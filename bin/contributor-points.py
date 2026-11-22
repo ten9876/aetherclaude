@@ -37,7 +37,7 @@ MAINTAINERS = {'ten9876'}
 # Core dev team: shown with a shield badge. Doesn't affect scoring or who can
 # win (only the maintainer is excluded). Compared case-insensitively.
 CORE_TEAM = {c.lower() for c in ('ten9876', 'jensenpat', 'rfoust', 'NF0T', 'nigelfenton', 'K5PTB', 'Ozy311',
-                                 'chibondking')}           # scored and shown, never eligible to win
+                                 'chibondking', 'on8st')}           # scored and shown, never eligible to win
 # Not ranked. AetherClaude is the agent's GitHub user account (its PRs are
 # opened under it as well as under the App); claude is the account commits
 # co-authored by Claude are attributed to. Compared case-insensitively.
