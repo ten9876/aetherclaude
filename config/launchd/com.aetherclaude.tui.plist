@@ -10,7 +10,7 @@
         <string>--port</string>
         <string>7681</string>
         <string>--interface</string>
-        <string>0.0.0.0</string>
+        <string>127.0.0.1</string>
         <string>--writable</string>
         <string>--max-clients</string>
         <string>3</string>
