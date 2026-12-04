@@ -290,6 +290,11 @@ def db_open(path):
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     c = sqlite3.connect(path, timeout=30)   # the dashboard writes webhooks concurrently
     c.execute('PRAGMA journal_mode=WAL')
+    # macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC makes
+    # commits and checkpoints durable across a power loss. Both writers
+    # (this collector and the dashboard's webhook store) open through here.
+    c.execute('PRAGMA fullfsync=ON')
+    c.execute('PRAGMA checkpoint_fullfsync=ON')
     c.executescript(SCHEMA)
     for m in MIGRATIONS:
         try:
