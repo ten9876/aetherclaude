@@ -2669,6 +2669,12 @@ def active_jobs_poller():
 # datetimes ('YYYY-MM-DD HH:MM:SS', UTC), lower inclusive, upper exclusive.
 ACTIVITY_WINDOW_DAYS = 7
 _activity_window_cache = {}      # window end -> (built at, payload), bounded
+# The "agent events" line counts the agent's and its tooling's events.
+# eslogger's per-process telemetry (fork/exit/unlink of every process under
+# the agent UID, the dashboard's own shell-outs included) runs to ~1M rows a
+# day against ~15k for every other source together; it is Ring 3's series,
+# and on this chart it would flatten the rest of the day to the baseline.
+ACTIVITY_LINE_EXCLUDE_SQL = "source!='eslogger'"
 
 
 def _activity_codeguard_marks(conn, w0, w1):
@@ -2801,7 +2807,8 @@ def activity_window(end, now=None):
             "SELECT strftime('%Y-%m-%dT%H:',created_at) || "
             "printf('%02d',(CAST(strftime('%M',created_at) AS INTEGER)/15)*15) || ':00Z', "
             "COUNT(*), SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
-            "FROM events WHERE created_at>=? AND created_at<? GROUP BY 1", (w0, w1))}
+            "FROM events WHERE created_at>=? AND created_at<? AND " + ACTIVITY_LINE_EXCLUDE_SQL +
+            " GROUP BY 1", (w0, w1))}
         for t in range(t0, end + 1, 900):
             key = time.strftime('%Y-%m-%dT%H:%M:00Z', time.gmtime(t))
             ev, bl = got.get(key, (0, 0))
@@ -11867,7 +11874,8 @@ a{{color:#0a6aba}}
                         "printf('%02d',(CAST(strftime('%M',created_at) AS INTEGER)/15)*15) || ':00Z', "
                         "COUNT(*), "
                         "SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
-                        "FROM events WHERE created_at>=datetime('now','-24 hours') GROUP BY 1")}
+                        "FROM events WHERE created_at>=datetime('now','-24 hours') AND "
+                        + ACTIVITY_LINE_EXCLUDE_SQL + " GROUP BY 1")}
                     base = int(nowt // 900) * 900
                     for i in range(95, -1, -1):
                         key = time.strftime('%Y-%m-%dT%H:%M:00Z', time.gmtime(base - i * 900))

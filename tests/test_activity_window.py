@@ -54,6 +54,8 @@ def main():
     for t, ty in ((END - 95 * 900, 'EXEC'), (END - 95 * 900 + 10, 'BLOCK'), (END, 'EXEC'),
                   (END - 96 * 900, 'EXEC'), (END + 900, 'EXEC')):
         c.execute("INSERT INTO events VALUES (?,?,?,?,?)", (sqlt(t), ty, '', 'x', ''))
+    for i in range(50):       # OS telemetry: not part of the agent events line
+        c.execute("INSERT INTO events VALUES (?,?,?,?,?)", (sqlt(END + i), 'FORK', '', 'eslogger', ''))
     c.execute("INSERT INTO codeguard_findings(scan_time,severity,source,ref,rule_id,title,file_path) "
               "VALUES (?,?,?,?,?,?,?)", (sqlt(END - 3600), 'HIGH', 'pr', '7000', 'CG-1', 't', 'f.c'))
     c.commit()
@@ -72,8 +74,8 @@ def main():
     check("96 buckets, first 23 h 45 m before the end", len(a) == 96
           and a[0]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END - 95 * 900))
           and a[-1]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END)), a[0]['t'])
-    check("counts from that span only", (a[0]['events'], a[0]['blocked'], a[-1]['events'],
-                                          sum(b['events'] for b in a)) == (2, 1, 1, 3), str(a[0]))
+    check("counts from that span only, eslogger left out", (a[0]['events'], a[0]['blocked'], a[-1]['events'],
+                                          sum(b['events'] for b in a)) == (2, 1, 1, 3), str(a[-1]))
     check("workflow markers in the window, with the CodeGuard summary",
           [m['num'] for m in w['workflow']] == ['7000'] and w['workflow'][0].get('codeguard'),
           str(w['workflow']))
