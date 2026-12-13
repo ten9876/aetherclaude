@@ -6,6 +6,7 @@
 #   /src     — AetherSDR source tree (e.g. /Users/aetherclaude/workspace/AetherSDR)
 #   /tools   — aetherclaude bin/ dir with codegraph-extract-clangd.py & analyzer
 #   /out     — host data dir; final codegraph.db is written here
+#   /qtcache — persistent Qt cache (AETHER_QT_CACHE) for setup-qt.sh
 #
 # Steps:
 #   1. cmake -B /tmp/build with CMAKE_EXPORT_COMPILE_COMMANDS=ON.
@@ -30,6 +31,20 @@ TMP_DB=$OUT/codegraph.db.new
 
 t0=$(date +%s)
 echo "[codegraph-run] started at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Step 0: the Qt the checkout pins. setup-qt.sh reads cmake/qt-pin.env and
+# installs that exact build into the cache (a no-op when it is already there);
+# AetherQtPin.cmake then finds it through AETHER_QT_CACHE. --no-keychain: the
+# keychain build writes into the source tree, which is mounted read-only; the
+# image's qtkeychain-qt6-dev satisfies find_package for a configure-only pass.
+export AETHER_QT_CACHE=/qtcache
+echo "[codegraph-run] Qt from $SRC/cmake/qt-pin.env"
+"$SRC/scripts/setup/setup-qt.sh" --no-keychain > /tmp/setup-qt.log 2>&1 || {
+    echo "[codegraph-run] setup-qt.sh failed — see /tmp/setup-qt.log"
+    tail -40 /tmp/setup-qt.log
+    exit 1
+}
+echo "[codegraph-run] Qt prefix: $("$SRC/scripts/setup/setup-qt.sh" --print-prefix 2>/dev/null)"
 
 # Step 1: cmake configure (cheap — ~0.5s). We use Ninja because the
 # CI image has it and it skips a few cmake gotchas around ExternalProject

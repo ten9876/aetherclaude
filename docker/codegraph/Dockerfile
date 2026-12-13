@@ -1,12 +1,12 @@
 # Codegraph extractor image — self-contained Ubuntu 26.04 LTS with the
 # dev headers AetherSDR uses + clang/libclang/python-clang.
 #
-# The base tracks AetherSDR's Qt floor and cannot drop below it. CMakeLists
-# hard-fails under Qt 6.8 (FATAL_ERROR, not a warning), and the configure step
-# here exists purely to emit compile_commands.json for the clangd extractor, so
-# a base whose Qt is too old fails the whole refresh. 24.04 LTS ships Qt 6.4.2
-# and silently broke this job on 2026-08-01 — every nightly run failed and the
-# graph went a month stale before anyone looked. 26.04 LTS ships 6.10.2.
+# Qt does not come from apt. AetherSDR's CMakeLists refuses any Qt below the
+# floor in cmake/qt-pin.env (6.12 since late 2026; Ubuntu 26.04 ships 6.10.2),
+# so codegraph-run.sh installs the checkout's pinned Qt with the checkout's own
+# scripts/setup/setup-qt.sh into a cache volume mounted at /qtcache. A pin bump
+# costs one download on the next refresh instead of an image rebuild. The apt
+# Qt below stays for the packages built against it (qtkeychain-qt6-dev).
 #
 # We use Ubuntu directly (not the ghcr.io aethersdr-ci base) because
 # that base is published as amd64-only — on the Mac Mini M4 it would
@@ -23,6 +23,7 @@
 #     -v /Users/aetherclaude/workspace/AetherSDR:/src:ro \
 #     -v /Users/Shared/aetherclaude/bin:/tools:ro \
 #     -v /Users/Shared/aetherclaude/data:/out \
+#     -v /Users/Shared/aetherclaude/cache/qt:/qtcache \
 #     aetherclaude-codegraph:latest \
 #     /codegraph-run.sh
 
@@ -43,6 +44,7 @@ RUN apt-get update && apt-get install -y \
     curl \
     make \
     python3 \
+    python3-venv \
     qt6-base-dev \
     qt6-multimedia-dev \
     qt6-websockets-dev \
