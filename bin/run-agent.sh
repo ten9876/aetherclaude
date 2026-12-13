@@ -2570,15 +2570,15 @@ work that is already merged."
             # C++ from the start — not just gets scanned after — and point it at
             # the other language-scoped rules to consult when relevant (fixers have
             # not opened those unprompted). The four injected rules are vendored
-            # verbatim from cosai-oasis/project-codeguard 1.5.0 (CC BY 4.0; see
+            # verbatim from cosai-oasis/project-codeguard 2.0.0 (CC BY 4.0; see
             # config/codeguard/NOTICE.md); the full set is the plugin checkout.
             # They go in the system prompt (run_claude's 4th argument), not the
             # prompt. Fail-open.
             local codeguard_rules=""
             local cg_dir="/Users/Shared/aetherclaude/config/codeguard/rules"
-            local cg_full="/Users/aetherclaude/.claude/plugins/marketplaces/project-codeguard/sources/rules"
-            if [ -f "$cg_dir/codeguard-1-hardcoded-credentials.md" ]; then
-                codeguard_rules=$(printf 'Cisco **CodeGuard** secure-by-default rules are ACTIVE — apply them while writing the fix; do not introduce patterns they forbid. These ALWAYS apply:\n\n%s\n\n%s\n\n%s\n\nFor the C/C++ you touch, this rule also applies:\n\n%s\n\nWhen the fix touches input parsing, authentication, authorization, file handling, logging or stored data, read and follow the matching rule under `%s/core/` before writing: codeguard-0-input-validation-injection.md, codeguard-0-authentication-mfa.md, codeguard-0-authorization-access-control.md, codeguard-0-file-handling-and-uploads.md, codeguard-0-logging.md, codeguard-0-data-storage.md. When you apply a rule, note it briefly in the PR body (e.g. "CodeGuard: snprintf per safe-c-functions").' "$(cat "$cg_dir/codeguard-1-hardcoded-credentials.md")" "$(cat "$cg_dir/codeguard-1-crypto-algorithms.md")" "$(cat "$cg_dir/codeguard-1-digital-certificates.md" 2>/dev/null)" "$(cat "$cg_dir/codeguard-0-safe-c-functions.md" 2>/dev/null)" "$cg_full")
+            local cg_full="/Users/aetherclaude/.claude/plugins/marketplaces/project-codeguard/skills/codeguard/references"
+            if [ -f "$cg_dir/hardcoded-credentials.md" ]; then
+                codeguard_rules=$(printf 'Cisco **CodeGuard** secure-by-default rules are ACTIVE — apply them while writing the fix; do not introduce patterns they forbid. These ALWAYS apply:\n\n%s\n\n%s\n\n%s\n\nFor the C/C++ you touch, this rule also applies:\n\n%s\n\nWhen the fix touches input parsing, authentication, authorization, file handling, logging or stored data, read and follow the matching rule under `%s/` before writing: input-validation-injection.md, authentication-mfa.md, authorization-access-control.md, file-handling-and-uploads.md, logging.md, data-storage.md. When you apply a rule, note it briefly in the PR body (e.g. "CodeGuard: snprintf per write-memory-safe-systems-code").' "$(cat "$cg_dir/hardcoded-credentials.md")" "$(cat "$cg_dir/crypto-algorithms.md")" "$(cat "$cg_dir/digital-certificates.md" 2>/dev/null)" "$(cat "$cg_dir/write-memory-safe-systems-code.md" 2>/dev/null)" "$cg_full")
             fi
             local prompt
             prompt=$(render_skill "$skill_template" "ISSUE_NUMBER" "$number" "ISSUE_TITLE" "$title" "ISSUE_BODY" "$issue_body" "ISSUE_COMMENTS" "$issue_comments" "ATTACHMENTS" "$attachments_section" "RETRY_CONTEXT" "$retry_context" "REPO_PACK" "$repo_pack" "DETECTOR_CANDIDATES" "$detector_candidates" "BRANCH" "$branch" "WORKSPACE" "$WORKTREE")

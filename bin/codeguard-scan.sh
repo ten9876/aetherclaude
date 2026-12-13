@@ -89,7 +89,7 @@ REMEDIATION = {
     "CG-NET-001": "Validate and allowlist outbound URLs",
     "CG-DESER-001": "Use yaml.safe_load or json for deserialization; never unpickle untrusted data",
     "CG-SQL-001": "Use parameterized queries with bind variables",
-    "CG-CRYPTO-001": "Use SHA-256 or stronger; see codeguard-0-additional-cryptography",
+    "CG-CRYPTO-001": "Use SHA-256 or stronger; see CodeGuard additional-cryptography",
     "CG-PATH-001": "Canonicalize paths and validate against an allowed root directory",
 }
 def _redacted(v):
