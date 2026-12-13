@@ -10635,8 +10635,40 @@ def build_stats_payload():
     return payload
 
 
+# Click-tracking tags that social sites and mailers append to shared links
+# (Facebook adds ?fbclid=…). The router below matches exact paths, so a tagged
+# link 404s; do_GET redirects to the same URL with these removed.
+_TRACKING_PARAMS = frozenset((
+    'fbclid', 'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'msclkid',
+    'twclid', 'ttclid', 'li_fat_id', 'igshid', 'yclid', 'mc_cid', 'mc_eid',
+    '_ga', '_gl', 'ref_src', 'si',
+))
+
+
+def _strip_tracking(path):
+    """Return path without tracking query params, or None if it has none."""
+    base, sep, query = path.partition('?')
+    if not sep:
+        return None
+    parts = [p for p in query.split('&') if p]
+    keep = [p for p in parts
+            if not ((k := p.split('=', 1)[0].lower()) in _TRACKING_PARAMS
+                    or k.startswith('utm_'))]
+    if query and len(keep) == len(parts) and query == '&'.join(parts):
+        return None
+    return base + ('?' + '&'.join(keep) if keep else '')
+
+
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
+        clean = _strip_tracking(self.path)
+        if clean is not None:
+            self.send_response(302)
+            self.send_header('Location', clean or '/')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path=='/':
             self.send_response(200);self.send_header('Content-Type','text/html');self.end_headers()
             # Point the static "Galileo console" links at the configured instance
