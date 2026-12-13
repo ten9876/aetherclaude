@@ -1476,7 +1476,10 @@ def compute_posture():
     elif d <= 10: st('r2', 'yellow', f'{d} proxy denial(s) in 24h')
     else: st('r2', 'red', f'{d} proxy denials in 24h (agent probing?)')
 
-    if rs.get('agent_running') and not rs.get('r3_es_events'):
+    es = rs.get('eslogger') or {}
+    if es.get('status') == 'down':
+        st('r3', 'red', f"eslogger down: {es.get('reason')}")
+    elif rs.get('agent_running') and not rs.get('r3_es_events'):
         st('r3', 'yellow', 'agent running but no OS telemetry')
     else:
         st('r3', 'green', 'OS telemetry flowing' if rs.get('r3_es_events') else 'agent idle')
@@ -2948,9 +2951,9 @@ DC_GATEWAY_RESPAWNS = 3         # launchd runs per check that mean a crash loop
 DC_GATEWAY_SUBSYSTEMS = ('api', 'guardrail', 'telemetry', 'watcher')
 DC_GATEWAY_REALERT_SECS = 6 * 3600
 
-def _dc_gateway_launchd():
-    """launchd's view of the gateway job: {'loaded', 'runs', 'state', 'last_exit'}."""
-    r = subprocess.run(['/bin/launchctl', 'print', DC_GATEWAY_JOB], capture_output=True,
+def _launchd_job(job):
+    """launchd's view of a job: {'loaded', 'runs', 'state', 'last_exit'}."""
+    r = subprocess.run(['/bin/launchctl', 'print', job], capture_output=True,
                        text=True, timeout=10)
     out = r.stdout
     info = {'loaded': r.returncode == 0}
@@ -2964,7 +2967,7 @@ def _dc_gateway_problem(prev_runs):
     """(reason or None, launchd info) for one check."""
     info = {}
     try:
-        info = _dc_gateway_launchd()
+        info = _launchd_job(DC_GATEWAY_JOB)
     except Exception as _e:
         _log_exc('dc_gateway_launchd', _e, every=600)
     if info and not info.get('loaded'):
@@ -3054,6 +3057,65 @@ class _LogTail:
         end = data.rfind(b'\n') + 1
         self.pos += end
         return data[:end].decode('utf-8', 'replace').splitlines()
+
+# ── eslogger watch ──────────────────────────────────────────────────────
+# Ring 3's OS telemetry comes from eslogger-bridge (root, KeepAlive). When
+# Endpoint Security refuses the client (the Python binary launchd runs has
+# no Full Disk Access; a Homebrew Python upgrade changes that path), the
+# bridge exits at once and launchd respawns it: no events arrive, whether or
+# not the agent is running. The refusal in eslogger.log, or a respawn loop,
+# lasting ESLOGGER_GRACE turns Ring 3 red and raises a critical alert.
+ESLOGGER_JOB = 'system/com.aetherclaude.eslogger'
+ESLOGGER_LOG = '/Users/aetherclaude/logs/eslogger.log'
+ESLOGGER_CHECK_SECS = 60
+ESLOGGER_GRACE = 120
+ESLOGGER_RESPAWNS = 3
+ESLOGGER_REALERT_SECS = 6 * 3600
+_ES_REFUSED = 'ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED'
+
+def _eslogger_problem(prev_runs, lines):
+    """(reason or None, launchd info) for one check; lines = eslogger.log since the last check."""
+    info = {}
+    try:
+        info = _launchd_job(ESLOGGER_JOB)
+    except Exception as _e:
+        _log_exc('eslogger_launchd', _e, every=600)
+    if info and not info.get('loaded'):
+        return 'launchd job is not loaded', info
+    if any(_ES_REFUSED in l for l in lines):
+        return ('Endpoint Security refused the client: the Python it runs under '
+                'needs Full Disk Access'), info
+    runs = int(info['runs']) if str(info.get('runs', '')).isdigit() else None
+    if runs is not None and prev_runs is not None and runs - prev_runs >= ESLOGGER_RESPAWNS:
+        return (f'launchd respawned it {runs - prev_runs} times in a minute '
+                f'(last exit {info.get("last_exit", "?")})'), info
+    return None, info
+
+def eslogger_watch():
+    tail = _LogTail(ESLOGGER_LOG)
+    tail.read()   # anchor at the end: only lines written from now on count
+    prev_runs, bad_since, alerted = None, None, {'reason': None, 'at': 0.0}
+    while True:
+        try:
+            reason, info = _eslogger_problem(prev_runs, tail.read())
+            if str(info.get('runs', '')).isdigit():
+                prev_runs = int(info['runs'])
+            now = time.time()
+            bad_since = (bad_since or now) if reason else None
+            down = bool(reason) and now - bad_since >= ESLOGGER_GRACE
+            ring_stats['eslogger'] = {'status': 'down' if down else 'ok', 'reason': reason if down else None,
+                                      'checked_at': now_utc_iso(), 'launchd_runs': info.get('runs'),
+                                      'last_exit': info.get('last_exit')}
+            if down and (reason.split(' (')[0] != (alerted['reason'] or '').split(' (')[0]
+                         or now - alerted['at'] > ESLOGGER_REALERT_SECS):
+                stats['alerts'].append({'time': now_utc_iso(), 'severity': 'critical',
+                                        'msg': f'ESLOGGER: {reason} — no OS telemetry for the agent while it is down'})
+                alerted = {'reason': reason, 'at': now}
+            elif not reason:
+                alerted = {'reason': None, 'at': 0.0}
+        except Exception as _e:
+            _log_exc('eslogger_watch', _e, every=600)
+        time.sleep(ESLOGGER_CHECK_SECS)
 
 def _origin_errors(lines):
     return sum(1 for l in lines if _ORIGIN_ERROR in l and _ORIGIN_SELF in l)
@@ -13295,6 +13357,7 @@ def main():
     threading.Thread(target=active_jobs_poller,daemon=True).start()
     threading.Thread(target=mirror_watch,daemon=True).start()
     threading.Thread(target=dc_gateway_watch,daemon=True).start()
+    threading.Thread(target=eslogger_watch,daemon=True).start()
     threading.Thread(target=webhook_intake_watch,daemon=True).start()
     threading.Thread(target=_operating_notes_loop,daemon=True).start()
     threading.Thread(target=db_batch_writer,daemon=True).start()

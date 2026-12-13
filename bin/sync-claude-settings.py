@@ -10,8 +10,9 @@ flag, which covers the orchestrator and nothing else.
 
 This script lands config/claude/deny-tools.json into the settings file so
 the same set applies to every claude invocation on the account. It also
-pins the keys in PINNED: syncClaudeAiPlugins=false keeps plugins enabled on
-the claude.ai account (synced at login) out of the agent's sessions.
+pins the keys in PINNED: syncClaudeAiPlugins/syncClaudeAiSkills=false keep
+plugins and skills enabled on the claude.ai account (synced at login) out
+of the agent's sessions.
 
 Deliberately a merge, not a write: settings.json also holds model,
 effortLevel, hooks, env, theme, tui and enabledPlugins, all of which are
@@ -33,7 +34,7 @@ import tempfile
 
 DEFAULT_SETTINGS = '/Users/aetherclaude/.claude/settings.json'
 DEFAULT_DENY_LIST = '/Users/Shared/aetherclaude/config/claude/deny-tools.json'
-PINNED = {'syncClaudeAiPlugins': False}
+PINNED = {'syncClaudeAiPlugins': False, 'syncClaudeAiSkills': False}
 
 
 def main():
