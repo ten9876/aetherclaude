@@ -256,6 +256,9 @@ def append_event(entry):
     """Append to memory ring buffer + DB queue. Redacts secrets. Generates alerts."""
     entry = dict(entry)
     entry['args'] = _redact(entry.get('args', ''))
+    # Producers that know an event has no trace say so; eslogger's process
+    # events are per-UID, not per-run, so the active trace can't own them.
+    no_fallback = entry.pop('_no_trace_fallback', False) or entry.get('source') == 'eslogger'
     # Backfill trace_id from the active trace if the producer didn't supply
     # one. TWO gates:
     #   - wall-clock window: don't keep stamping forever after a webhook
@@ -268,7 +271,7 @@ def append_event(entry):
     #     event would get the new trace_id and cascade into the
     #     time-window correlator's MIN(ts), pulling in more pre-webhook
     #     rows.
-    if not entry.get('trace_id') and _active_trace_id:
+    if not entry.get('trace_id') and _active_trace_id and not no_fallback:
         now = time.time()
         if now - _active_trace_started_ts < _TRACE_FALLBACK_WINDOW_SECS:
             ev_ts_str = (entry.get('time', '') or '')[:19]
@@ -4644,6 +4647,28 @@ def tail_nftables_log():
 # entire Claude swimlane.
 _session_trace = {}  # filepath -> (trace_id, lock_key); stable for file lifetime
 _WORKTREE_RE = re.compile(r'--claude-worktrees-(.+)$')
+# run-agent.sh records <session id> -> trace id here before it starts Claude
+# (run_claude), and the session's transcript is named after that ID.
+SESSION_TRACE_DIR = '/Users/aetherclaude/state/session-trace'
+_SESSION_ID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+def _session_id_of(filepath):
+    """The Claude session ID a transcript belongs to: its file name, or for a
+    subagent transcript (<session>/subagents/...) the parent session's."""
+    if '/subagents/' in filepath:
+        name = os.path.basename(filepath.split('/subagents/', 1)[0])
+    elif filepath.endswith('.jsonl'):
+        name = os.path.basename(filepath)[:-len('.jsonl')]
+    else:
+        return None
+    return name if _SESSION_ID_RE.fullmatch(name) else None
+
+def _session_trace_unmapped(filepath):
+    """True for a transcript named by a session ID that run-agent.sh never
+    recorded: a run outside the orchestrator (eval, batch or stale triage,
+    release notes, a manual claude -p). Its events have no trace."""
+    sid = _session_id_of(filepath)
+    return bool(sid) and not os.path.exists(os.path.join(SESSION_TRACE_DIR, sid))
 
 def _session_trace_lookup(filepath):
     """Return (trace_id, lock_key) for a Claude session JSONL path. Cached
@@ -4653,6 +4678,16 @@ def _session_trace_lookup(filepath):
     cached = _session_trace.get(filepath)
     if cached is not None:
         return cached
+    sid = _session_id_of(filepath)
+    if sid:
+        try:
+            with open(os.path.join(SESSION_TRACE_DIR, sid)) as f:
+                tid = f.read().strip() or None
+        except OSError:
+            tid = None
+        if tid:
+            _session_trace[filepath] = (tid, None)
+            return tid, None
     # Subagent transcripts live under <project>/<session>/subagents/ (directly,
     # or nested as subagents/workflows/<wf>/agent-*.jsonl); attribute them to
     # the parent session's project directory.
@@ -4866,6 +4901,7 @@ def tail_sessions():
                                 trace_id, _lk = _session_trace_lookup(filepath)
                                 with lock:
                                     entry = {
+                                        '_no_trace_fallback': not trace_id and _session_trace_unmapped(filepath),
                                         'time': ts,
                                         'type': 'TOOL',
                                         'uid': 965,
@@ -5452,6 +5488,8 @@ def tail_claude_transcripts():
                         # try (best-effort for calendar-triggered runs
                         # where there's no webhook to look up).
                         'trace_id': file_trace_id.get(path),
+                        '_no_trace_fallback': not file_trace_id.get(path)
+                                              and _session_trace_unmapped(path),
                     }
                     with lock:
                         append_event(entry)

@@ -769,6 +769,15 @@ run_claude() {
     local claude_session_id
     claude_session_id=$(uuidgen | tr 'A-Z' 'a-z')
     export LAST_CLAUDE_SESSION_ID="$claude_session_id"
+    # Record which trace this session belongs to before Claude starts. The
+    # dashboard attributes the transcript (named after the session ID), its
+    # subagents and its tool calls by this file; parallel runs share a cwd,
+    # so neither the path nor the "active" trace can tell them apart.
+    local session_trace_dir="/Users/aetherclaude/state/session-trace"
+    if [ -n "${AETHER_TRACE_ID:-}" ] && mkdir -p "$session_trace_dir" 2>/dev/null; then
+        printf '%s\n' "$AETHER_TRACE_ID" > "$session_trace_dir/$claude_session_id" 2>/dev/null || true
+        find "$session_trace_dir" -type f -mtime +14 -delete 2>/dev/null || true
+    fi
     # Up to 3 attempts (1 initial + 2 retries) on transient Anthropic API
     # socket drops. Trace 42301770 (#2624) hit this: Claude was 7 min
     # into legitimate implement work when the API socket closed mid-
