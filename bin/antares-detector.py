@@ -991,7 +991,10 @@ def localize(repo, cwe, context, max_commands):
             paths, per_file, dropped = existing_candidates(*_candidate_files(args), files)
             if dropped:
                 result['dropped_candidates'] = dropped
-            result['verdict'] = 'vulnerable' if paths else 'no_candidates'
+            # Without a CWE the model is localizing the issue's code, not
+            # naming a vulnerability (its rationales describe the bug report);
+            # those runs say 'localized' so nothing reads them as a finding.
+            result['verdict'] = ('vulnerable' if cwe else 'localized') if paths else 'no_candidates'
             result['candidates'] = paths
             result['candidate_reasons'] = per_file
             result['rationale'] = _extract_rationale(args, content)

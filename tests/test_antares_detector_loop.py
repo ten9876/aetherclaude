@@ -68,12 +68,12 @@ class Script:
         return self.replies.pop(0) if self.replies else call('submit_no_vulnerability_found')
 
 
-def run(replies, max_commands=15):
+def run(replies, max_commands=15, cwe='CWE-787'):
     script = Script(replies)
     real_gen, real_carto = det.generate, det.cartographer_slice
     det.generate, det.cartographer_slice = script, (lambda cwe: '')
     try:
-        return det.localize(repo, 'CWE-787', 'packet parser crash', max_commands), script
+        return det.localize(repo, cwe, 'packet parser crash', max_commands), script
     finally:
         det.generate, det.cartographer_slice = real_gen, real_carto
 
@@ -137,6 +137,10 @@ try:
           last_tool_response(sc.prompts[-1]))
     check('submission after close accepted', res['verdict'] == 'vulnerable'
           and res['candidates'] == ['src/a.cpp'], res['verdict'])
+    res, _ = run([call('terminal', command='cat src/a.cpp'),
+                  call('submit_vulnerable_files', ranked_files=['src/a.cpp'])], cwe='')
+    check('a run without a CWE localizes instead of naming a vulnerability',
+          res['verdict'] == 'localized' and res['candidates'] == ['src/a.cpp'], res['verdict'])
     check('history replays tool calls without reasoning',
           'reasoning about it' not in sc.prompts[-1] and sc.prompts[-1].count('<tool_call>\n{"name": "terminal"') >= 4)
     check('duplicate response repeats the first output', 'already run at turn 1' in sc.prompts[2]

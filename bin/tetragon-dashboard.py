@@ -5970,7 +5970,7 @@ function fmtCompact(n){if(n==null)return '—';if(n>=1e6)return (n/1e6).toFixed(
 // exhausted, timeout) all mean "no candidate files reported"; only the model
 // being down/erroring is 'skipped', and no_tool_call (the model never issued
 // a usable tool call) is 'no verdict'.
-function antVerdictLabel(v){v=(v||'').toString().toLowerCase();if(v==='vulnerable')return 'CANDIDATES';if(v==='server_unreachable'||v==='error')return 'SKIPPED';if(v==='no_tool_call')return 'NO VERDICT';return 'NO FINDINGS';}
+function antVerdictLabel(v){v=(v||'').toString().toLowerCase();if(v==='vulnerable')return 'CANDIDATES';if(v==='localized')return 'LOCALIZED';if(v==='server_unreachable'||v==='error')return 'SKIPPED';if(v==='no_tool_call')return 'NO VERDICT';return 'NO FINDINGS';}
 function deltaHtml(cur,prev,upIsGood){
   if(cur==null||prev==null)return '<span class="x-delta" style="color:var(--muted-dim)">—</span>';
   const d=cur-prev;
@@ -6919,7 +6919,7 @@ cs+=`<div class="si clickable" onclick="showSkillScan()"><span class="n"><span c
 cs+=`<div class="si clickable" onclick="showCodeGuard()"><span class="n"><span class="stag codeguard">scan</span> CodeGuard</span><span class="c">${r.r6_files_scanned||0} files · ${r.r6_findings||0} findings</span></div>`;
 cs+=`<div class="si clickable" onclick="showTetragon()"><span class="n"><span class="stag tetragon">ebpf</span> Tetragon</span><span class="c" style="color:#27a86f">active</span></div>`;
 cs+=`<div class="si clickable" onclick="showAibom()"><span class="n"><span class=\"stag codeguard\">scan</span> AIBOM (C++)</span><span class="c">${r.r6_aibom_components||0} components · ${r.r6_aibom_models||0} models</span></div>`;
-cs+=`<div class="si clickable" onclick="showAntares()"><span class="n"><span class="stag mcp">detect</span> Antares Detector</span><span class="c">${(r.r6_antares_candidates||0)} candidates${r.r6_antares_last_issue?` · #${r.r6_antares_last_issue}`:''}</span></div>`;
+cs+=`<div class="si clickable" onclick="showAntares()"><span class="n"><span class="stag mcp">detect</span> Antares Detector</span><span class="c">${r.r6_antares_verdict==='localized'?`${r.r6_antares_candidates||0} localized`:`${(r.r6_antares_candidates||0)} candidates`}${r.r6_antares_last_issue?` · #${r.r6_antares_last_issue}`:''}</span></div>`;
 cs+=`<div class="si"><span class="n muted">AI Defense SDK</span><span class="c muted">pending license</span></div>`;
 cs+=`<div class="si"><span class="n muted">A2A Scanner</span><span class="c muted">single agent (N/A)</span></div>`;
 cs+=`<div class="si"><span class="n">Project SBOM</span><span class="c"><a href="/sbom.json" target="_blank" style="color:#5de3ff;text-decoration:none">View</a></span></div>`;
@@ -7119,8 +7119,8 @@ const cands=lastData.rings?.r6_antares_candidates||0;
 const verdict=lastData.rings?.r6_antares_verdict||'';
 const lastIssue=lastData.rings?.r6_antares_last_issue||'';
 let h='<p style="color:#8598b4;margin-bottom:12px">Cisco Foundation AI <strong>Antares-1B</strong> — a local 1B vulnerability-localization model. On every issue/PR it explores the repo via a sandboxed terminal loop (grep/find/cat/ls only, ≤15 commands), seeded by the Cartographer security overlay, and reports candidate vulnerable files. Advisory (the Foundry Detector stage).</p>';
-const sev=cands>0?'HIGH':'SAFE';
-h+=`<div class="modal-finding ${sev}"><span class="sev ${sev}">${cands>0?'CANDIDATES':antVerdictLabel(verdict)}</span> latest run${lastIssue?` (#${esc(String(lastIssue))})`:''}: ${cands} candidate file${cands===1?'':'s'}</div>`;
+const loc=verdict==='localized',sev=cands>0&&!loc?'HIGH':'SAFE';
+h+=`<div class="modal-finding ${sev}"><span class="sev ${sev}">${cands>0&&!loc?'CANDIDATES':antVerdictLabel(verdict)}</span> latest run${lastIssue?` (#${esc(String(lastIssue))})`:''}: ${cands} candidate file${cands===1?'':'s'}</div>`;
 h+=`<div id="antares-list" style="margin-top:12px"><p style="color:#8598b4">Loading detector findings…</p></div>`;
 h+=`<div class="detail" style="margin-top:12px;color:#8598b4">Model served locally via Ollama (loopback) · sandboxed allowlist-jail loop (bin/antares-detector.py) · seeded by the <a href="/cartographer" target="_blank" style="color:#5de3ff;text-decoration:none">Cartographer</a> --cwe overlay</div>`;
 document.getElementById('modal-title').textContent='Antares Detector — Vulnerability Localization';
@@ -7134,7 +7134,7 @@ fh+=`<p style="color:#8598b4;margin-bottom:8px">${d.runs} run${d.runs===1?'':'s'
 const byRun={};
 for(const f of d.findings){(byRun[f.scan_time]=byRun[f.scan_time]||[]).push(f)}
 for(const [ts,rows] of Object.entries(byRun).slice(0,20)){
-const r0=rows[0],hasCand=rows.some(x=>x.file);
+const r0=rows[0],hasCand=rows.some(x=>x.file)&&r0.verdict!=='localized';
 const sc=hasCand?'HIGH':'SAFE';
 fh+=`<div class="modal-finding ${sc}" style="margin-bottom:8px">`;
 fh+=`<span class="sev ${sc}">${hasCand?'CANDIDATES':antVerdictLabel(r0.verdict)}</span> `;

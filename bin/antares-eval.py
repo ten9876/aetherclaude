@@ -29,6 +29,9 @@ import subprocess
 import sys
 import time
 
+# A run that named files: 'vulnerable' with a CWE, 'localized' without one.
+FLAGGED = ('vulnerable', 'localized')
+
 DEFAULT_DETECTOR = '/Users/aetherclaude/bin/antares-detector.py'
 DEFAULT_SOURCE = '/Users/aetherclaude/workspace/AetherSDR'
 DEFAULT_EVAL_REPO = '/Users/aetherclaude/data/antares/eval/repo'
@@ -146,12 +149,12 @@ def summarize(rows):
                 'file_f1': round(_mean([_mean([r['f1'] for r in rs]) for rs in by_entry.values()]), 4),
                 'gt_in_candidates': f"{sum(r['hit'] for r in pos)}/{len(pos)}",
                 'gt_in_candidates_lenient': f"{sum(r['hit_lenient'] for r in pos)}/{len(pos)}",
-                'flagged_vulnerable': f"{sum(r['verdict'] == 'vulnerable' for r in pos)}/{len(pos)}",
+                'flagged_vulnerable': f"{sum(r['verdict'] in FLAGGED for r in pos)}/{len(pos)}",
                 'mean_candidates': round(_mean([len(r['candidates']) for r in pos
-                                                if r['verdict'] == 'vulnerable']), 2),
+                                                if r['verdict'] in FLAGGED]), 2),
             })
         if neg:
-            s['negatives_flagged_vulnerable'] = f"{sum(r['verdict'] == 'vulnerable' for r in neg)}/{len(neg)}"
+            s['negatives_flagged_vulnerable'] = f"{sum(r['verdict'] in FLAGGED for r in neg)}/{len(neg)}"
         s['mean_commands'] = round(_mean([r['commands_used'] or 0 for r in pos + neg]), 1)
         s['mean_elapsed_s'] = round(_mean([r['elapsed_s'] or 0 for r in pos + neg]), 1)
         out[arm] = s

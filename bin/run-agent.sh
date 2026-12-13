@@ -462,17 +462,14 @@ run_antares_detector() {
             return 0
         fi
 
-        # Unseeded runs flag most issues they see, so their findings are not
-        # posted on the model's word alone (see run_validator).
-        if [ -z "$cwe" ]; then
-            record_action "$number" "detect" "vulnerable" "success" "held (no CWE named): $cands"
-            log "ANTARES: ${kind} #${number} vulnerable — ${cands} (generic run, no comment)"
-            return 0
-        fi
-
         post_antares_comment "$number" "$token" "$out_issue" ""
         record_action "$number" "detect" "vulnerable" "success" "$cands"
         log "ANTARES: ${kind} #${number} vulnerable — ${cands}"
+    elif [ "$verdict" = "localized" ] && [ -n "$cands" ]; then
+        # No CWE named: the files the issue's code lives in, a hint for the
+        # fixer and the Validator, never a public comment on its own.
+        record_action "$number" "detect" "localized" "success" "$cands"
+        log "ANTARES: ${kind} #${number} localized — ${cands} (no CWE named, no comment)"
     else
         record_action "$number" "detect" "$verdict" "success" "no candidates"
         log "ANTARES: ${kind} #${number} verdict=${verdict} (no comment)"
@@ -505,7 +502,7 @@ run_validator() {
     local fuzz_seconds="${ANTARES_FUZZ_SECONDS:-40}"
     [ -s "$cache" ] || return 0
     [ -x "$validator" ] || return 0
-    [ "$(jq -r '.verdict // ""' "$cache" 2>/dev/null)" = "vulnerable" ] || return 0
+    case "$(jq -r '.verdict // ""' "$cache" 2>/dev/null)" in vulnerable|localized) ;; *) return 0 ;; esac
     # Toolchain presence by directory, not brew's exit code (brew is owned by
     # another user and may return non-zero for the agent even when installed).
     local qtprefix llvmprefix
@@ -2568,15 +2565,21 @@ work that is already merged."
             # file(s) + rationale into the fixer as a starting point.
             local detector_candidates=""
             local ant_cache="/Users/aetherclaude/data/antares/issue-${number}.json"
-            if [ -s "$ant_cache" ] \
-               && [ "$(jq -r '.verdict // ""' "$ant_cache" 2>/dev/null)" = "vulnerable" ]; then
-                local ant_files ant_why ant_val
+            local ant_verdict=""
+            [ -s "$ant_cache" ] && ant_verdict=$(jq -r '.verdict // ""' "$ant_cache" 2>/dev/null)
+            if [ "$ant_verdict" = "vulnerable" ] || [ "$ant_verdict" = "localized" ]; then
+                local ant_files ant_why ant_val ant_head
                 ant_files=$(jq -r '(.candidates // [])[] | "- " + .' "$ant_cache" 2>/dev/null || echo "")
                 ant_why=$(jq -r '.rationale // ""' "$ant_cache" 2>/dev/null || echo "")
                 # Validator verdict, if the finding was exercised under ASan/UBSan.
                 ant_val=$(jq -r 'if .validation then "\nFoundry Validator ran the real code under ASan/UBSan on " + (.validation.file // "?") + ": verdict " + (.validation.verdict // "?") + " (CONFIRMED = a sanitizer reproduced the bug; UNCONFIRMED = it did not reproduce — treat the candidate with more skepticism)." else "" end' "$ant_cache" 2>/dev/null || echo "")
+                if [ "$ant_verdict" = "localized" ]; then
+                    ant_head='Antares Detector — file(s) where the code this issue concerns likely lives (a starting point, not a vulnerability finding; confirm before editing):'
+                else
+                    ant_head='Antares Detector — candidate vulnerable file(s) localized for this issue (a lead, not gospel; confirm before editing):'
+                fi
                 if [ -n "$ant_files" ]; then
-                    detector_candidates=$(printf 'Antares Detector — candidate vulnerable file(s) localized for this issue (a lead, not gospel; confirm before editing):\n%s\n\n%s%s' "$ant_files" "$ant_why" "$ant_val")
+                    detector_candidates=$(printf '%s\n%s\n\n%s%s' "$ant_head" "$ant_files" "$ant_why" "$ant_val")
                 fi
             fi
 
