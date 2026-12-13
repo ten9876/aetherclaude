@@ -2677,6 +2677,23 @@ _activity_window_cache = {}      # window end -> (built at, payload), bounded
 ACTIVITY_LINE_EXCLUDE_SQL = "source!='eslogger'"
 
 
+def _activity_counts(conn, w0, w1):
+    """{'YYYY-MM-DDTHH:MM:00Z': (events, blocked)} per 15-minute bucket for
+    the agent events line, for events that happened in [w0, w1) (SQL UTC
+    datetimes). Bucketed by each event's own timestamp, so history
+    re-imported later lands on its real date instead of the minute it was
+    stored; rows without one fall back to created_at. Rows are found by
+    created_at, allowing an hour for events stored after they happened."""
+    return {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT strftime('%Y-%m-%dT%H:',et) || "
+        "printf('%02d',(CAST(strftime('%M',et) AS INTEGER)/15)*15) || ':00Z', "
+        "COUNT(*), SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
+        "FROM (SELECT CASE WHEN timestamp GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:*' "
+        "THEN replace(substr(timestamp,1,19),'T',' ') ELSE created_at END AS et, type, policy "
+        "FROM events WHERE created_at>=? AND created_at<datetime(?,'+1 hour') AND "
+        + ACTIVITY_LINE_EXCLUDE_SQL + ") WHERE et>=? AND et<? GROUP BY 1", (w0, w1, w0, w1))}
+
+
 def _activity_codeguard_marks(conn, w0, w1):
     """CodeGuard runs: activity within 5 minutes clustered into one marker,
     carrying up to 12 entries for the hover card plus the true total and
@@ -2803,12 +2820,7 @@ def activity_window(end, now=None):
     out = {'end': end, 'activity': [], 'codeguard': [], 'workflow': []}
     conn = sqlite3.connect(EVENTS_DB, timeout=10)
     try:
-        got = {r[0]: (r[1], r[2]) for r in conn.execute(
-            "SELECT strftime('%Y-%m-%dT%H:',created_at) || "
-            "printf('%02d',(CAST(strftime('%M',created_at) AS INTEGER)/15)*15) || ':00Z', "
-            "COUNT(*), SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
-            "FROM events WHERE created_at>=? AND created_at<? AND " + ACTIVITY_LINE_EXCLUDE_SQL +
-            " GROUP BY 1", (w0, w1))}
+        got = _activity_counts(conn, w0, w1)
         for t in range(t0, end + 1, 900):
             key = time.strftime('%Y-%m-%dT%H:%M:00Z', time.gmtime(t))
             ev, bl = got.get(key, (0, 0))
@@ -4685,34 +4697,43 @@ def session_token_reconciler():
         time.sleep(SESSION_TOKEN_RECONCILE_SECS)
 
 
+def _transcript_sizes(paths):
+    """{path: size} for the transcripts present when a tailer starts. A
+    tailer reads such a file from that size on: what was appended after
+    startup is new and everything before it is history. A path missing from
+    the snapshot appeared after startup and is read from the start."""
+    out = {}
+    for p in paths:
+        try:
+            out[p] = os.path.getsize(p)
+        except OSError:
+            pass
+    return out
+
+
 def tail_sessions():
     """Watch Claude Code session files for tool_use events."""
     import glob, re
     last_positions = {}
-    startup_ts = time.time()
+    _session_glob = os.path.join(SESSION_DIR, '**', '*.jsonl')
+    at_startup = _transcript_sizes(glob.glob(_session_glob, recursive=True))
 
     while True:
         try:
             # Find all session files
             # Includes subagent transcripts (<session>/subagents/*.jsonl) so tool
             # calls made by sandbox subagents reach the stream too.
-            files = glob.glob(os.path.join(SESSION_DIR, '**', '*.jsonl'), recursive=True)
+            files = glob.glob(_session_glob, recursive=True)
 
             for filepath in files:
                 try:
                     size = os.path.getsize(filepath)
                     # First sighting of this file. Same semantics as
-                    # tail_claude_transcripts: a file last modified before
-                    # the dashboard started is pre-existing history — skip
-                    # to EOF instead of replaying it. Replaying re-inserted
-                    # every historical tool_use into events.db on every
-                    # dashboard restart (the DB hit 915MB of duplicates).
+                    # tail_claude_transcripts: a file present at startup is
+                    # read from its startup size (its history is already in
+                    # events.db); a file created since is read from the start.
                     if filepath not in last_positions:
-                        try:
-                            mtime = os.path.getmtime(filepath)
-                        except OSError:
-                            continue
-                        last_positions[filepath] = 0 if mtime > startup_ts else size
+                        last_positions[filepath] = at_startup.get(filepath, 0)
                     last_pos = last_positions[filepath]
 
                     # Skip if file hasn't grown
@@ -5188,7 +5209,23 @@ def tail_claude_transcripts():
     # protects us from multi-webhook bursts where _active_trace_id
     # would get overwritten to a later (wrong) trace mid-session.
     file_trace_id = {}
-    startup_ts = time.time()
+
+    def _list_paths():
+        """Every .jsonl under the projects tree."""
+        paths = []
+        for project in os.listdir(CLAUDE_PROJECTS_DIR):
+            pdir = os.path.join(CLAUDE_PROJECTS_DIR, project)
+            if not os.path.isdir(pdir):
+                continue
+            for fname in os.listdir(pdir):
+                if fname.endswith('.jsonl'):
+                    paths.append(os.path.join(pdir, fname))
+        return paths
+
+    try:
+        at_startup = _transcript_sizes(_list_paths())
+    except FileNotFoundError:
+        at_startup = {}
 
     def _trace_for_session_path(p):
         """Map a session JSONL path to a trace_id. Strategy:
@@ -5230,35 +5267,24 @@ def tail_claude_transcripts():
 
     while True:
         try:
-            # Enumerate every .jsonl under the projects tree.
-            paths = []
             try:
-                for project in os.listdir(CLAUDE_PROJECTS_DIR):
-                    pdir = os.path.join(CLAUDE_PROJECTS_DIR, project)
-                    if not os.path.isdir(pdir):
-                        continue
-                    for fname in os.listdir(pdir):
-                        if fname.endswith('.jsonl'):
-                            paths.append(os.path.join(pdir, fname))
+                paths = _list_paths()
             except FileNotFoundError:
                 time.sleep(10)
                 continue
 
             for path in paths:
                 try:
-                    st = os.stat(path)
-                    size = st.st_size
-                    mtime = st.st_mtime
+                    size = os.stat(path).st_size
                 except OSError:
                     continue
-                # First time we see this file. If it was modified BEFORE
-                # the dashboard started, it's pre-existing transcript
-                # history we don't want to replay — skip to end. If it
-                # appeared AFTER startup (real new agent session, OR a
-                # file written in one shot we haven't seen yet), start
-                # from offset 0 so we capture its content.
+                # First time we see this file. A file present at startup is
+                # read from its startup size: anything before that is
+                # history already stored, anything after it is new. A file
+                # created since startup (a new agent session, or one written
+                # in one shot) is read from offset 0.
                 if path not in file_offsets:
-                    file_offsets[path] = 0 if mtime > startup_ts else size
+                    file_offsets[path] = at_startup.get(path, 0)
                     # Snapshot the trace_id at file-discovery time. For
                     # post-startup files this is "right when the
                     # orchestrator that created the file is running",
@@ -11869,14 +11895,9 @@ a{{color:#0a6aba}}
                     # events + blocked over the last 24h in 15-minute buckets
                     # (96 points — high-res for the exec activity chart; the
                     # blocked tile sparkline consumes the same series)
-                    got = {r[0]: (r[1], r[2]) for r in conn.execute(
-                        "SELECT strftime('%Y-%m-%dT%H:',created_at) || "
-                        "printf('%02d',(CAST(strftime('%M',created_at) AS INTEGER)/15)*15) || ':00Z', "
-                        "COUNT(*), "
-                        "SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
-                        "FROM events WHERE created_at>=datetime('now','-24 hours') AND "
-                        + ACTIVITY_LINE_EXCLUDE_SQL + " GROUP BY 1")}
                     base = int(nowt // 900) * 900
+                    _fmt = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(t))
+                    got = _activity_counts(conn, _fmt(nowt - 86400), _fmt(base + 900))
                     for i in range(95, -1, -1):
                         key = time.strftime('%Y-%m-%dT%H:%M:00Z', time.gmtime(base - i * 900))
                         ev, bl = got.get(key, (0, 0))

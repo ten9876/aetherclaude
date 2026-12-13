@@ -42,7 +42,7 @@ def main():
     td.ISSUE_ACTIONS_DB = os.path.join(d, 'ia.db')
     c = sqlite3.connect(td.EVENTS_DB)
     c.executescript("""
-      CREATE TABLE events(created_at, type, policy, source, args);
+      CREATE TABLE events(created_at, type, policy, source, args, timestamp DEFAULT '');
       CREATE TABLE codeguard_findings(id INTEGER PRIMARY KEY, scan_time, severity, source, ref,
                                       rule_id, title, file_path);
       CREATE TABLE detector_findings(id INTEGER PRIMARY KEY, scan_time, issue_number, verdict,
@@ -53,9 +53,17 @@ def main():
     END = NOW // 900 * 900 - 3 * 86400            # a window three days back
     for t, ty in ((END - 95 * 900, 'EXEC'), (END - 95 * 900 + 10, 'BLOCK'), (END, 'EXEC'),
                   (END - 96 * 900, 'EXEC'), (END + 900, 'EXEC')):
-        c.execute("INSERT INTO events VALUES (?,?,?,?,?)", (sqlt(t), ty, '', 'x', ''))
+        c.execute("INSERT INTO events VALUES (?,?,?,?,?,'')", (sqlt(t), ty, '', 'x', ''))
     for i in range(50):       # OS telemetry: not part of the agent events line
-        c.execute("INSERT INTO events VALUES (?,?,?,?,?)", (sqlt(END + i), 'FORK', '', 'eslogger', ''))
+        c.execute("INSERT INTO events VALUES (?,?,?,?,?,'')", (sqlt(END + i), 'FORK', '', 'eslogger', ''))
+    iso = lambda t: td.time.strftime('%Y-%m-%dT%H:%M:%S.000Z', td.time.gmtime(t))
+    # Old history re-imported into the window: counted on its own date (outside).
+    for i in range(30):
+        c.execute("INSERT INTO events VALUES (?,?,?,?,?,?)",
+                  (sqlt(END + 5), 'TOOL', '', 'claude-code', '', iso(END - 40 * 86400)))
+    # Stored 20 minutes after it happened: counted in the bucket it happened in.
+    c.execute("INSERT INTO events VALUES (?,?,?,?,?,?)",
+              (sqlt(END - 10 * 900 + 1200), 'TOOL', '', 'claude-code', '', iso(END - 10 * 900 + 30)))
     c.execute("INSERT INTO codeguard_findings(scan_time,severity,source,ref,rule_id,title,file_path) "
               "VALUES (?,?,?,?,?,?,?)", (sqlt(END - 3600), 'HIGH', 'pr', '7000', 'CG-1', 't', 'f.c'))
     c.commit()
@@ -75,7 +83,9 @@ def main():
           and a[0]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END - 95 * 900))
           and a[-1]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END)), a[0]['t'])
     check("counts from that span only, eslogger left out", (a[0]['events'], a[0]['blocked'], a[-1]['events'],
-                                          sum(b['events'] for b in a)) == (2, 1, 1, 3), str(a[-1]))
+                                          sum(b['events'] for b in a)) == (2, 1, 1, 4), str(a[-1]))
+    check("a late-stored event counts where it happened, re-imported history does not",
+          a[-11]['events'] == 1 and a[-12]['events'] == 0 and a[-10]['events'] == 0, str(a[-12:-9]))
     check("workflow markers in the window, with the CodeGuard summary",
           [m['num'] for m in w['workflow']] == ['7000'] and w['workflow'][0].get('codeguard'),
           str(w['workflow']))
