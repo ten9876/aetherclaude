@@ -17,7 +17,9 @@ The launching agent gives you:
 - the repository root to audit (a checkout of the change),
 - the changed files to audit and, where known, the changed line ranges,
 - the harness triage reasons (which dangerous APIs, input boundaries or
-  CodeGuard findings made the change audit-worthy).
+  CodeGuard findings made the change audit-worthy),
+- the CodeGuard findings on the changed lines, each with a harness ID
+  (`CG1`, `CG2`, ...), when there are any.
 
 Audit only those files. Read callers or callees elsewhere only to judge
 whether data reaching the changed code is attacker-controlled.
@@ -76,6 +78,8 @@ Return markdown only:
   `path:line` — rule file — what is wrong, who controls the input, and the
   concrete fix.
 - **Discarded:** one line per false-positive group (rule + reason).
+- **CodeGuard verdicts:** one line per harness finding ID you were given:
+  `CG3 — confirmed | needs-human | false-positive — reason`.
 - **Rules checked:** the rule files you applied.
 
 Your findings are leads for the launching agent, which confirms each one

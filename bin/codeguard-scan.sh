@@ -1,11 +1,19 @@
 #!/opt/homebrew/bin/bash
 # Shared Cisco DefenseClaw CodeGuard scanner.
 #
-# Scans the files changed vs `main` in <scan_root> with CodeGuard, records the
-# findings to the events DB (tagged by SOURCE/REF) + codeguard-latest.json (for
-# the dashboard), and prints the aggregated findings as JSON to stdout:
-#     {"findings":[ {id,severity,title,description,location,remediation,file}, ... ],
-#      "errors":[ {file,error}, ... ]}
+# Scans the files changed since the merge-base with `main` in <scan_root> with
+# CodeGuard, records the findings to the events DB (tagged by SOURCE/REF, each
+# marked on_changed_line) + codeguard-latest.json (for the dashboard), and
+# prints the findings on changed lines as JSON to stdout:
+#     {"findings":[ {id,severity,title,description,location,remediation,file,
+#                    line_number,on_changed_line}, ... ],
+#      "errors":[ {file,error}, ... ],
+#      "filtered":{"non_codeguard":N, "ignored_rules":N, "outside_diff":N}}
+# Only the CodeGuard rules (CG-*) count, minus CODEGUARD_IGNORED_RULES.
+# `scan code` also runs DefenseClaw's ClawShield content patterns (CS-*),
+# written for prompts and tool calls; on source code they match comment
+# backticks, `&&`, hex constants and LAN addresses, so they are dropped here.
+# A finding without a line number is treated as on a changed line.
 # A file the scanner could not scan (non-zero exit, or output that is not a
 # findings object) is listed under "errors", never counted as clean.
 #
@@ -24,8 +32,8 @@ SCAN_ROOT="${1:-.}"
 SOURCE="${2:-agent}"
 REF="${3:-}"
 
-EVENTS_DB="/Users/aetherclaude/data/events.db"
-LATEST_JSON="/Users/aetherclaude/logs/codeguard-latest.json"
+EVENTS_DB="${CODEGUARD_EVENTS_DB:-/Users/aetherclaude/data/events.db}"
+LATEST_JSON="${CODEGUARD_LATEST_JSON:-/Users/aetherclaude/logs/codeguard-latest.json}"
 # `defenseclaw-gateway scan code` runs against the real ~/.defenseclaw: since
 # 0.8.5 it requires the v8 config there and refuses an empty isolated HOME.
 CODEGUARD="/Users/aetherclaude/.local/bin/defenseclaw-gateway"
@@ -35,14 +43,18 @@ emit_empty() { echo '{"findings":[],"errors":[]}'; exit 0; }
 [ -x "$CODEGUARD" ] || { jq -cn --arg e "scanner not installed: $CODEGUARD" '{findings:[], errors:[{file:"", error:$e}]}'; exit 0; }
 [ -d "$SCAN_ROOT" ] || emit_empty
 
-CHANGED=$(git -C "$SCAN_ROOT" diff --name-only main 2>/dev/null || true)
+# The merge-base, not main's tip: a branch behind main would otherwise count
+# main's later changes as its own. Covers uncommitted work too.
+BASE=$(git -C "$SCAN_ROOT" merge-base main HEAD 2>/dev/null || echo main)
+CHANGED=$(git -C "$SCAN_ROOT" diff --name-only "$BASE" 2>/dev/null || true)
 [ -n "$CHANGED" ] || emit_empty
 
 ACC=$(mktemp -t codeguard-acc.XXXXXX)
 ERRS=$(mktemp -t codeguard-errs.XXXXXX)
 CG_ERR=$(mktemp -t codeguard-stderr.XXXXXX)
+COUNTS=$(mktemp -t codeguard-counts.XXXXXX)
 echo '[]' > "$ACC"
-trap 'rm -f "$ACC" "$ERRS" "$CG_ERR"' EXIT
+trap 'rm -f "$ACC" "$ERRS" "$CG_ERR" "$COUNTS"' EXIT
 
 for file in $CHANGED; do
     [ -f "$SCAN_ROOT/$file" ] || continue
@@ -59,15 +71,41 @@ for file in $CHANGED; do
         continue
     fi
 
+    # Lines this change adds or modifies in the file, as "a-b,c-d".
+    RANGES=$(git -C "$SCAN_ROOT" diff -U0 "$BASE" -- "$file" 2>/dev/null \
+        | sed -nE 's/^@@ -[0-9,]+ \+([0-9]+)(,([0-9]+))? @@.*/\1 \3/p' \
+        | awk '{n = ($2 == "") ? 1 : $2; if (n > 0) printf "%s%d-%d", (c++ ? "," : ""), $1, $1 + n - 1}')
+
     # Record findings (tagged) + accumulate them for the caller.
     echo "$RES" | SCAN_ROOT="$SCAN_ROOT" SCAN_FILE="$file" CG_SOURCE="$SOURCE" CG_REF="$REF" \
-        EVENTS_DB="$EVENTS_DB" LATEST_JSON="$LATEST_JSON" ACC="$ACC" python3 -c '
+        EVENTS_DB="$EVENTS_DB" LATEST_JSON="$LATEST_JSON" ACC="$ACC" COUNTS="$COUNTS" \
+        CHANGED_RANGES="$RANGES" python3 -c '
 import sys, json, sqlite3, os
 try:
     d = json.loads(sys.stdin.read() or "{}")
 except Exception:
     d = {}
 findings = d.get("findings", []) or []
+IGNORED_RULES = {"CG-PATH-001"}   # matches every relative #include ("../")
+raw = len(findings)
+findings = [f for f in findings if str(f.get("id", "")).startswith("CG-")]
+non_codeguard = raw - len(findings)
+findings = [f for f in findings if f.get("id") not in IGNORED_RULES]
+ignored = raw - non_codeguard - len(findings)
+changed = []
+for part in (os.environ.get("CHANGED_RANGES") or "").split(","):
+    if "-" in part:
+        a, b = part.split("-", 1)
+        changed.append((int(a), int(b)))
+def _on_changed(f):
+    line = f.get("line_number")
+    return not isinstance(line, int) or any(a <= line <= b for a, b in changed)
+for f in findings:
+    f["on_changed_line"] = _on_changed(f)
+in_diff = [f for f in findings if f["on_changed_line"]]
+with open(os.environ["COUNTS"], "a") as fh:
+    fh.write(json.dumps({"non_codeguard": non_codeguard, "ignored_rules": ignored,
+                         "outside_diff": len(findings) - len(in_diff)}) + "\n")
 if not findings:
     sys.exit(0)
 scan_file = os.environ.get("SCAN_FILE", "")
@@ -116,7 +154,7 @@ try:
         acc = json.load(fh)
 except Exception:
     acc = []
-acc.extend(findings)
+acc.extend(in_diff)
 with open(acc_path, "w") as fh:
     json.dump(acc, fh)
 
@@ -130,7 +168,7 @@ if source == "agent":
                 existing = json.load(fh)
         except Exception:
             existing = []
-        existing.extend(findings)
+        existing.extend(in_diff)
         with open(lj, "w") as fh:
             json.dump(existing, fh)
     except Exception:
@@ -150,12 +188,14 @@ try:
         db.execute("ALTER TABLE codeguard_findings ADD COLUMN source TEXT DEFAULT \"agent\"")
     if "ref" not in cols:
         db.execute("ALTER TABLE codeguard_findings ADD COLUMN ref TEXT")
+    if "on_changed_line" not in cols:
+        db.execute("ALTER TABLE codeguard_findings ADD COLUMN on_changed_line INTEGER")
     for f in findings:
         db.execute(
-            "INSERT INTO codeguard_findings (file_path, rule_id, severity, title, description, location, remediation, source, ref) VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO codeguard_findings (file_path, rule_id, severity, title, description, location, remediation, source, ref, on_changed_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (scan_file, f.get("id",""), f.get("severity",""), f.get("title",""),
              f.get("description",""), f.get("location",""), f.get("remediation",""),
-             source, ref))
+             source, ref, 1 if f["on_changed_line"] else 0))
     db.commit(); db.close()
 except Exception:
     pass
@@ -163,7 +203,7 @@ except Exception:
 done
 
 # Emit the aggregated findings for the caller (block decision / comment / feed).
-ACC="$ACC" ERRS="$ERRS" python3 -c '
+ACC="$ACC" ERRS="$ERRS" COUNTS="$COUNTS" python3 -c '
 import json, os
 try:
     with open(os.environ["ACC"]) as fh:
@@ -175,6 +215,15 @@ try:
         errors = [json.loads(l) for l in fh if l.strip()]
 except Exception:
     errors = [{"file": "", "error": "could not read scanner errors"}]
-print(json.dumps({"findings": acc, "errors": errors}))
+filtered = {"non_codeguard": 0, "ignored_rules": 0, "outside_diff": 0}
+try:
+    with open(os.environ["COUNTS"]) as fh:
+        for l in fh:
+            if l.strip():
+                for k, v in json.loads(l).items():
+                    filtered[k] = filtered.get(k, 0) + v
+except Exception:
+    pass
+print(json.dumps({"findings": acc, "errors": errors, "filtered": filtered}))
 ' 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"could not aggregate scanner output"}]}'
 exit 0
