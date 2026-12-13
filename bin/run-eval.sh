@@ -93,7 +93,11 @@ def run_agent(flow, case):
         # No bypassPermissions; action tools disallowed. Pure text assessment.
         # Prompt goes via stdin (claude -p reads it) so no prompt content can
         # ever be parsed as a CLI flag.
+        # --strict-mcp-config with no --mcp-config: the scorer starts no MCP
+        # servers (account-synced plugins included), same isolation as the
+        # agent entry points.
         out = subprocess.run(['claude', '-p', '--model', 'claude-opus-5-5',
+                              '--setting-sources', 'user', '--strict-mcp-config',
                               '--disallowedTools', _SCORER_DISALLOWED],
                              input=prompt, capture_output=True, text=True, timeout=600)
         if not out.stdout.strip():
