@@ -1498,8 +1498,11 @@ def compute_posture():
     dc = rs.get('dc_gateway') or {}
     skill_bad = 'threat' in str(rs.get('r6_skill_status', '')).lower() or \
                 'unsafe' in str(rs.get('r6_skill_status', '')).lower()
+    cg = rs.get('codegraph') or {}
     if dc.get('status') == 'down':
         st('r6', 'red', f"DefenseClaw gateway down: {dc.get('reason')}")
+    elif cg.get('status') == 'stale':
+        st('r6', 'red', f"code graph not refreshing: {cg.get('reason')}")
     elif threats > 0 or skill_bad:
         st('r6', 'red', f'{threats} MCP threat(s)' if threats else 'skill scanner findings')
     elif w['guard_blocks_24h'] > 0 or rs.get('r6_findings_24h', 0) > 0:
@@ -3135,6 +3138,89 @@ def eslogger_watch():
         except Exception as _e:
             _log_exc('eslogger_watch', _e, every=600)
         time.sleep(ESLOGGER_CHECK_SECS)
+
+# ── Codegraph freshness watch ───────────────────────────────────────────
+# The code graph (security triage's boundary signal, the Cartographer overlay
+# that seeds Antares) is rebuilt by com.aetherclaude.codegraph-refresh when
+# AetherSDR's HEAD moves and nightly. A failed refresh leaves the previous
+# graph in place, so a broken job looks like a quiet one. Behind HEAD with
+# the job's last run failed, or behind HEAD and older than CODEGRAPH_MAX_AGE,
+# raises a critical alert and turns the scanners control red once it has
+# lasted CODEGRAPH_GRACE (a refresh takes ~45 min).
+CODEGRAPH_REFRESH_JOB = 'system/com.aetherclaude.codegraph-refresh'
+CODEGRAPH_SRC = '/Users/aetherclaude/workspace/AetherSDR'
+CODEGRAPH_CHECK_SECS = 300
+CODEGRAPH_GRACE = 1800
+CODEGRAPH_MAX_AGE = 26 * 3600
+CODEGRAPH_REALERT_SECS = 12 * 3600
+
+def _codegraph_problem(info, recorded, current, extracted_at, now):
+    """(kind, reason) when the code graph needs attention, else None. info is
+    launchd's view of the refresh job; recorded/current the indexed and live
+    HEAD; extracted_at the graph's build time (ISO, UTC)."""
+    if not recorded or not current or recorded == current:
+        return None
+    if str(info.get('state', '')).strip() == 'running':
+        return None
+    last = str(info.get('last_exit', '')).strip()
+    if last and last not in ('0', '(never exited)'):
+        return ('failing', f'refresh job last exited {last}; the graph indexes '
+                           f'{recorded[:8]}, HEAD is {current[:8]}')
+    try:
+        built = datetime.strptime(str(extracted_at)[:19], '%Y-%m-%dT%H:%M:%S') \
+                        .replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    if now - built > CODEGRAPH_MAX_AGE:
+        return ('stale', f'graph built {(now - built) / 3600:.0f} h ago and behind HEAD '
+                         f'({recorded[:8]} vs {current[:8]})')
+    return None
+
+def codegraph_watch():
+    bad_since, alerted = None, {'kind': None, 'at': 0.0}
+    while True:
+        try:
+            info, meta, cur = {}, {}, ''
+            try:
+                info = _launchd_job(CODEGRAPH_REFRESH_JOB)
+            except Exception as _e:
+                _log_exc('codegraph_launchd', _e, every=3600)
+            try:
+                conn = sqlite3.connect(f'file:{CODEGRAPH_DB}?mode=ro', uri=True, timeout=5)
+                try:
+                    meta = dict(conn.execute('SELECT key, value FROM metadata').fetchall())
+                finally:
+                    conn.close()
+            except sqlite3.Error as _e:
+                _log_exc('codegraph_meta', _e, every=3600)
+            try:
+                out = subprocess.run(['git', '-C', CODEGRAPH_SRC, 'rev-parse', 'HEAD'],
+                                     capture_output=True, text=True, timeout=10)
+                if out.returncode == 0:
+                    cur = out.stdout.strip()
+            except Exception as _e:
+                _log_exc('codegraph_head', _e, every=3600)
+            now = time.time()
+            rec = (meta.get('src_head_sha') or '').strip()
+            prob = _codegraph_problem(info, rec, cur, meta.get('extracted_at') or '', now)
+            bad_since = (bad_since or now) if prob else None
+            down = bool(prob) and now - bad_since >= CODEGRAPH_GRACE
+            ring_stats['codegraph'] = {'status': 'stale' if down else 'ok',
+                                       'reason': prob[1] if down else None,
+                                       'checked_at': now_utc_iso(),
+                                       'extracted_at': meta.get('extracted_at'),
+                                       'indexed': rec[:12], 'head': cur[:12],
+                                       'last_exit': info.get('last_exit')}
+            if down and (prob[0] != alerted['kind'] or now - alerted['at'] > CODEGRAPH_REALERT_SECS):
+                stats['alerts'].append({'time': now_utc_iso(), 'severity': 'critical',
+                                        'msg': f'CODEGRAPH: {prob[1]} — security triage and the '
+                                               f'Cartographer are working from an old graph'})
+                alerted = {'kind': prob[0], 'at': now}
+            elif not prob:
+                alerted = {'kind': None, 'at': 0.0}
+        except Exception as _e:
+            _log_exc('codegraph_watch', _e, every=600)
+        time.sleep(CODEGRAPH_CHECK_SECS)
 
 def _origin_errors(lines):
     return sum(1 for l in lines if _ORIGIN_ERROR in l and _ORIGIN_SELF in l)
@@ -13387,6 +13473,7 @@ def main():
     threading.Thread(target=mirror_watch,daemon=True).start()
     threading.Thread(target=dc_gateway_watch,daemon=True).start()
     threading.Thread(target=eslogger_watch,daemon=True).start()
+    threading.Thread(target=codegraph_watch,daemon=True).start()
     threading.Thread(target=webhook_intake_watch,daemon=True).start()
     threading.Thread(target=_operating_notes_loop,daemon=True).start()
     threading.Thread(target=db_batch_writer,daemon=True).start()

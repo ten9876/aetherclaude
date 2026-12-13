@@ -134,6 +134,23 @@ for f in "$REPO_DIR"/config/launchd/*.plist; do
     fi
 done
 
+echo "==> Codegraph extractor image"
+# The codegraph refresh runs aetherclaude-codegraph:latest; rebuild it when its
+# Dockerfile or entrypoint changes. Docker runs under colima as jeremy. Never
+# fatal: on a failed build the refresh keeps running the previous image.
+CG_DIR="$REPO_DIR/docker/codegraph"
+CG_STAMP=/Users/Shared/aetherclaude/cache/codegraph-image.sha256
+cg_sum=$(cat "$CG_DIR/Dockerfile" "$CG_DIR/codegraph-run.sh" | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat "$CG_STAMP" 2>/dev/null || true)" != "$cg_sum" ]; then
+    if sudo -u jeremy -H /opt/homebrew/opt/docker/bin/docker build -q \
+           -t aetherclaude-codegraph:latest "$CG_DIR" >/dev/null 2>&1; then
+        echo "$cg_sum" | sudo -u jeremy tee "$CG_STAMP" >/dev/null
+        echo "   rebuilt aetherclaude-codegraph:latest"
+    else
+        echo "   WARNING: codegraph image build failed (the refresh keeps the previous image)"
+    fi
+fi
+
 echo "==> Asserting power-failure auto-recovery settings"
 # Server power posture, asserted every deploy (idempotent) so an OS update
 # or manual System Settings change can't silently strip it:

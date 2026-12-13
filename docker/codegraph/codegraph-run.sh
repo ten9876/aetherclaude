@@ -45,6 +45,8 @@ echo "[codegraph-run] Qt from $SRC/cmake/qt-pin.env"
     exit 1
 }
 echo "[codegraph-run] Qt prefix: $("$SRC/scripts/setup/setup-qt.sh" --print-prefix 2>/dev/null)"
+# Each pin keeps a ~2 GB generation; after a pin change drop the old ones.
+"$SRC/scripts/setup/setup-qt.sh" --prune > /dev/null 2>&1 || true
 
 # Step 1: cmake configure (cheap — ~0.5s). We use Ninja because the
 # CI image has it and it skips a few cmake gotchas around ExternalProject

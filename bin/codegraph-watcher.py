@@ -11,7 +11,8 @@ State lives in /Users/Shared/aetherclaude/data/.watcher-state so the
 watcher doesn't repeatedly re-kick the same SHA while extraction is
 still running (or if the refresh job is unhealthy and never publishes).
 The state file records the last SHA we triggered for and a timestamp;
-we only re-trigger on a NEW SHA, never on the same one twice.
+we re-trigger on a NEW SHA, or on the same one once RETRY_AFTER has passed
+without it being indexed (the refresh failed).
 
 Designed to be a one-shot: launchd runs it on a 60 s StartInterval
 and lets it exit. KeepAlive would loop forever inside a single
@@ -35,6 +36,10 @@ REFRESH_LABEL = 'system/com.aetherclaude.codegraph-refresh'
 # seconds, even if the SHA has moved again. Extraction takes ~3 min;
 # stacking triggers wastes resources.
 MIN_INTERVAL = 180
+# A SHA we already kicked for and that still isn't indexed RETRY_AFTER
+# seconds later means that refresh failed: kick it again (a full extraction
+# takes ~45 min, so 6 h is several missed attempts' worth of slack).
+RETRY_AFTER = 6 * 3600
 
 
 def log(msg: str) -> None:
@@ -131,9 +136,19 @@ def main() -> int:
         # In sync — silent exit (no log spam).
         return 0
     last_sha, last_ts = read_state()
-    # If we already triggered for this SHA, don't re-trigger.
+    # Already triggered for this SHA: wait, and retry once RETRY_AFTER has
+    # passed without it being indexed (the earlier refresh failed).
     if last_sha == cur:
-        return 0
+        if time.time() - last_ts < RETRY_AFTER:
+            return 0
+        log(f'{cur[:8]} still not indexed {RETRY_AFTER // 3600} h after the last '
+            f'kick (indexed {rec[:8] or "(unknown)"}); retrying codegraph-refresh')
+        rc = kick_refresh()
+        if rc == 0:
+            write_state(cur)
+        else:
+            log(f'launchctl kickstart returned {rc}')
+        return rc
     # Backoff so a flurry of pushes doesn't queue extractions
     # back-to-back. Extraction takes ~3 min; one trigger per 3-min
     # window is enough.
