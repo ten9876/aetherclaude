@@ -9,11 +9,14 @@ The denials were real but lived only in run-agent.sh's --disallowedTools
 flag, which covers the orchestrator and nothing else.
 
 This script lands config/claude/deny-tools.json into the settings file so
-the same set applies to every claude invocation on the account.
+the same set applies to every claude invocation on the account. It also
+pins the keys in PINNED: syncClaudeAiPlugins=false keeps plugins enabled on
+the claude.ai account (synced at login) out of the agent's sessions.
 
 Deliberately a merge, not a write: settings.json also holds model,
 effortLevel, hooks, env, theme, tui and enabledPlugins, all of which are
-managed by hand and must survive. Only permissions.deny is touched.
+managed by hand and must survive. Only permissions.deny and the PINNED
+keys are touched.
 
 Idempotent — re-running with the list already in place is a no-op and
 exits 0 without rewriting the file, so deploy can call it every time.
@@ -30,6 +33,7 @@ import tempfile
 
 DEFAULT_SETTINGS = '/Users/aetherclaude/.claude/settings.json'
 DEFAULT_DENY_LIST = '/Users/Shared/aetherclaude/config/claude/deny-tools.json'
+PINNED = {'syncClaudeAiPlugins': False}
 
 
 def main():
@@ -56,15 +60,17 @@ def main():
         return 1
 
     current = settings.get('permissions', {}).get('deny', [])
-    if current == desired:
-        print(f'deny list already current ({len(desired)} entries)')
+    pins = {k: v for k, v in PINNED.items() if settings.get(k) != v}
+    if current == desired and not pins:
+        print(f'deny list already current ({len(desired)} entries); pinned keys current')
         return 0
 
     if args.dry_run:
-        print(f'would set permissions.deny: {len(current)} -> {len(desired)} entries')
+        print(f'would set permissions.deny: {len(current)} -> {len(desired)} entries; pins: {pins}')
         return 0
 
     settings.setdefault('permissions', {})['deny'] = desired
+    settings.update(pins)
 
     # Preserve owner and mode: the file is aetherclaude:staff 0600 and the
     # agent must keep being able to read it after a root-run deploy.
@@ -83,7 +89,7 @@ def main():
             os.unlink(tmp)
         raise
 
-    print(f'permissions.deny: {len(current)} -> {len(desired)} entries')
+    print(f'permissions.deny: {len(current)} -> {len(desired)} entries; pinned: {pins or "none changed"}')
     return 0
 
 
