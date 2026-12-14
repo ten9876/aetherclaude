@@ -73,6 +73,15 @@ if ! sudo diff -q "$REPO_DIR/config/pf/com.aetherclaude" /etc/pf.anchors/com.aet
     sudo pfctl -a com.aetherclaude -f /etc/pf.anchors/com.aetherclaude 2>&1 | grep -v "could result\|No ALTQ\|ALTQ related" || true
     echo "   pf reloaded"
 fi
+# The anchor is enforced only while /etc/pf.conf references it.
+pf_ref=$(sudo /bin/bash "$REPO_DIR/bin/pf-ensure-anchor.sh" 2>&1) || pf_ref="error: $pf_ref"
+case "$pf_ref" in
+    present) ;;
+    added)
+        sudo pfctl -f /etc/pf.conf 2>&1 | grep -v "could result\|No ALTQ\|ALTQ related" || true
+        echo "   pf.conf now references the anchor; pf reloaded" ;;
+    *) echo "   WARNING: pf.conf anchor check failed: $pf_ref" ;;
+esac
 
 echo "==> Syncing cloudflared config"
 if ! sudo diff -q "$REPO_DIR/config/cloudflared/config.yml" /Users/aetherclaude/.cloudflared/config.yml >/dev/null 2>&1; then

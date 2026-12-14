@@ -8,6 +8,10 @@ credentials-file: /Users/aetherclaude/.cloudflared/6c4cfcc1-f51d-4843-bd19-b1895
 # the Cloudflare edge ranges (198.41.192.0/21, 198.41.200.0/21).
 protocol: http2
 
+# Connect to the edge over IPv4 only. The pf anchor pins the tunnel edge by its
+# IPv4 ranges, so edge connections over IPv6 would be dropped.
+edge-ip-version: "4"
+
 # Origins use 127.0.0.1, not "localhost". /etc/hosts maps localhost to both
 # 127.0.0.1 and ::1, and cloudflared's Go resolver may dial the IPv6 ::1 first
 # — but the local services listen on IPv4 only, so that path yields an immediate

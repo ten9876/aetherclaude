@@ -14,6 +14,12 @@
 # Uses only base-system paths (/sbin) so it carries no machine-specific config.
 set -euo pipefail
 
+# The anchor is enforced only while /etc/pf.conf references it, and macOS
+# updates can restore the stock file. A failure here must not stop pf being
+# enabled below.
+/bin/bash /Users/Shared/aetherclaude/bin/pf-ensure-anchor.sh >/dev/null \
+    || echo "pf-enable: pf.conf anchor check failed" >&2
+
 # Enable pf and (re)load the full ruleset, including the com.aetherclaude anchor
 # that /etc/pf.conf references. -E increments pf's enable reference count; running
 # it again when pf is already enabled is harmless.
