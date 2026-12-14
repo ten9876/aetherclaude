@@ -335,6 +335,101 @@ def render_cwe_slice(pack, cwe):
     return '\n'.join(o)
 
 
+# --------------------------------------------------------------------------
+# PR candidates — the Detector's seed for a pull request
+# --------------------------------------------------------------------------
+
+STRONG_CATEGORIES = ('cmd_exec', 'deserial', 'buffer_ops', 'alloc_free', 'format', 'path_ops')
+PR_HOPS = 2
+PR_MAX_FILES = 10
+PR_SITES_PER_FILE = 3
+PR_MAX_CHARS = 2500   # about the size of a --cwe slice; it feeds a 1B model
+
+
+def pr_candidates(conn, parsed, cwe='', max_files=PR_MAX_FILES):
+    """Files with dangerous-API sites in the PR's changed functions or within
+    PR_HOPS calls of them (either direction), most central first.
+
+    Returns [{'file', 'relation', 'score', 'sites': [...]}]; relation is
+    'changed', 'caller' or 'callee'. Only call_tags categories the CWE
+    implicates count when a CWE is given.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import codegraph_pr as cp
+    if not _has_table(conn, 'call_tags'):
+        return []
+    seeds, _ = cp.seed_symbols(conn, parsed)
+    if not seeds:
+        return []
+    kinds = ('calls', 'signal_slot')
+    callers = cp.neighbours(conn, seeds, PR_HOPS, 'callers', kinds=kinds, cap=3000)
+    callees = cp.neighbours(conn, seeds, PR_HOPS, 'callees', kinds=kinds, cap=3000)
+    relation = {s: 'changed' for s in seeds}
+    for s in callees:
+        relation.setdefault(s, 'callee')
+    for s in callers:
+        relation[s] = 'caller' if relation.get(s) != 'changed' else 'changed'
+    num = ''.join(ch for ch in str(cwe or '') if ch.isdigit())
+    cats = CWE_MAP.get(num, ALL_CATEGORIES) if num else ALL_CATEGORIES
+    files = {}
+    ids = list(relation)
+    cph = ','.join('?' * len(cats))
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        ph = ','.join('?' * len(chunk))
+        for r in conn.execute(
+                f"SELECT ct.file_path, ct.line_number, ct.api_name, ct.category, ct.symbol_id, "
+                f"s.qualified_name, COALESCE(s.betweenness, 0) bet "
+                f"FROM call_tags ct JOIN symbols s ON s.id = ct.symbol_id "
+                f"WHERE ct.symbol_id IN ({ph}) AND ct.category IN ({cph})",
+                list(chunk) + list(cats)):
+            f = files.setdefault(r['file_path'], {'file': r['file_path'], 'sites': [],
+                                                  'weight': 0, 'bet': 0.0, 'rel': set()})
+            f['sites'].append({'line': r['line_number'], 'api': r['api_name'],
+                               'category': r['category'], 'function': r['qualified_name'],
+                               'betweenness': r['bet']})
+            f['weight'] += 2 if r['category'] in STRONG_CATEGORIES else 1
+            f['bet'] = max(f['bet'], r['bet'])
+            f['rel'].add(relation[r['symbol_id']])
+    out = []
+    for f in files.values():
+        # By the functions holding the sites, not the file: a changed file's
+        # untouched function is only a caller or callee of the change.
+        rel = ('changed' if 'changed' in f['rel']
+               else 'caller' if 'caller' in f['rel'] else 'callee')
+        f['sites'].sort(key=lambda s: (s['category'] not in STRONG_CATEGORIES, -s['betweenness']))
+        out.append({'file': f['file'], 'relation': rel,
+                    'score': round(f['weight'] * (1 + 10 * f['bet']), 3),
+                    'sites': f['sites'][:PR_SITES_PER_FILE]})
+    out.sort(key=lambda f: (f['relation'] != 'changed', -f['score'], f['file']))
+    return out[:max_files]
+
+
+def render_pr_candidates(cands, head_sha='', cwe=''):
+    if not cands:
+        return ''
+    o = [f"# PR candidate files — AetherSDR @ {head_sha[:12]}"
+         + (f" · focus {cwe}" if cwe else ''),
+         f"Files with dangerous-API call sites in the code this PR changes or within "
+         f"{PR_HOPS} calls of it, most central first. Inspect these first.", '']
+    for rel, title in (('changed', '## In the functions this PR changes'),
+                       ('caller', f'## Calls into the change (within {PR_HOPS} calls)'),
+                       ('callee', f'## Called by the change (within {PR_HOPS} calls)')):
+        group = [c for c in cands if c['relation'] == rel]
+        if not group:
+            continue
+        o.append(title)
+        for c in group:
+            sites = '; '.join(f"{s['category']}: {s['api']} (L{s['line']}, in {s['function']})"
+                              for s in c['sites'])
+            o.append(f"- {c['file']} — {sites}")
+        o.append('')
+    text = '\n'.join(o).rstrip() + '\n'
+    if len(text) > PR_MAX_CHARS:
+        text = text[:PR_MAX_CHARS].rsplit('\n', 1)[0] + '\n'
+    return text
+
+
 def _atomic_write(path, text):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -352,16 +447,36 @@ def main():
     ap.add_argument('--implement-context', action='store_true',
                     help='Print the compact L0+L1 slice to stdout (for the implement-fix prompt).')
     ap.add_argument('--stdout', action='store_true', help='Print full markdown pack to stdout.')
+    ap.add_argument('--pr-candidates', metavar='DIFF_FILE',
+                    help="Print the Detector seed for a PR's diff to stdout (with --cwe: only "
+                         'the categories that CWE implicates).')
     args = ap.parse_args()
 
     if not os.path.exists(args.db):
         # Graceful: consumers that inline our stdout (implement-fix) get an
         # empty string rather than a hard error, so a missing DB never breaks
         # the agent — it just proceeds without the map.
-        if args.implement_context or args.cwe:
+        if args.implement_context or args.cwe or args.pr_candidates:
             return 0
         print(f'ERROR: db not found: {args.db}', file=sys.stderr)
         return 2
+    if args.pr_candidates:
+        # Fail-open like the other stdout modes: no seed rather than an error.
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import codegraph_pr as cp
+            with open(args.pr_candidates, errors='replace') as f:
+                parsed = cp.parse_ranges(f.read())
+            conn = _ro(args.db)
+            try:
+                sha = _meta(conn).get('src_head_sha', '')
+                sys.stdout.write(render_pr_candidates(pr_candidates(conn, parsed, args.cwe or ''),
+                                                      sha, args.cwe or ''))
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f'cartographer: --pr-candidates failed: {type(e).__name__}: {e}', file=sys.stderr)
+        return 0
     pack = build_pack(args.db, args.aibom)
 
     if args.implement_context:

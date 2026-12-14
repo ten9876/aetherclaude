@@ -928,13 +928,21 @@ def _tool(text):
     return {'role': 'tool', 'content': text}
 
 
-def localize(repo, cwe, context, max_commands):
-    """Run the agentic loop. Returns a verdict dict (fail-open)."""
+def localize(repo, cwe, context, max_commands, overlay=None, cwe_source='named'):
+    """Run the agentic loop. Returns a verdict dict (fail-open).
+
+    overlay replaces the Cartographer's --cwe slice when given (a PR's
+    candidate files). cwe_source 'inferred' means the harness chose the CWE
+    from the code, not the report: the model still searches for it, but the
+    verdict stays 'localized', as for a run without a CWE.
+    """
     started = time.time()
     result = {'verdict': 'error', 'candidates': [], 'commands_used': 0,
-              'cwe': cwe, 'transcript': [], 'duplicates_suppressed': 0,
-              'degenerate_rejections': 0, 'forced_submission': False}
-    messages = build_messages(cwe, context, cartographer_slice(cwe), max_commands)
+              'cwe': cwe, 'cwe_source': cwe_source if cwe else '', 'transcript': [],
+              'duplicates_suppressed': 0, 'degenerate_rejections': 0,
+              'forced_submission': False}
+    messages = build_messages(cwe, context,
+                              overlay if overlay else cartographer_slice(cwe), max_commands)
     files = snapshot_files(repo)
     inspected, hits = set(), set()
     history = {}                 # command -> (turn, exit, output)
@@ -994,7 +1002,9 @@ def localize(repo, cwe, context, max_commands):
             # Without a CWE the model is localizing the issue's code, not
             # naming a vulnerability (its rationales describe the bug report);
             # those runs say 'localized' so nothing reads them as a finding.
-            result['verdict'] = ('vulnerable' if cwe else 'localized') if paths else 'no_candidates'
+            # Neither does a CWE the harness inferred rather than the report named.
+            named = cwe and cwe_source != 'inferred'
+            result['verdict'] = ('vulnerable' if named else 'localized') if paths else 'no_candidates'
             result['candidates'] = paths
             result['candidate_reasons'] = per_file
             result['rationale'] = _extract_rationale(args, content)
@@ -1060,6 +1070,10 @@ def main():
     ap.add_argument('--cwe', default='', help='CWE-N to seed (optional).')
     ap.add_argument('--context', default='', help='Issue/PR text.')
     ap.add_argument('--issue', default='', help='Issue/PR number (for the record).')
+    ap.add_argument('--overlay-file', default='',
+                    help='Seed text to use instead of the Cartographer --cwe slice.')
+    ap.add_argument('--cwe-source', choices=('named', 'inferred'), default='named',
+                    help='inferred: the CWE came from the code, so the verdict stays localized.')
     ap.add_argument('--max-commands', type=int, default=15)
     ap.add_argument('--out', default='', help='Write verdict json to this path too.')
     args = ap.parse_args()
@@ -1072,7 +1086,15 @@ def main():
     snap = None
     try:
         snap = materialize_snapshot(os.path.realpath(args.repo))
-        res = localize(snap, args.cwe.strip(), args.context, args.max_commands)
+        overlay = ''
+        if args.overlay_file:
+            try:
+                with open(args.overlay_file, errors='replace') as f:
+                    overlay = f.read().strip()
+            except OSError:
+                overlay = ''
+        res = localize(snap, args.cwe.strip(), args.context, args.max_commands,
+                       overlay or None, args.cwe_source)
     except Exception as e:
         # Absolute backstop: the Detector is advisory and must never break
         # triage, so any unexpected failure becomes an empty fail-open verdict.
