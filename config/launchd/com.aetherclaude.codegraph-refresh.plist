@@ -73,6 +73,10 @@
     <string>/Users/jeremy</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+    <!-- colima's socket, not the CLI context: colima resets the context to
+         "default" whenever it stops, which would break every refresh. -->
+    <key>DOCKER_HOST</key>
+    <string>unix:///Users/jeremy/.colima/default/docker.sock</string>
   </dict>
 
   <key>StartCalendarInterval</key>

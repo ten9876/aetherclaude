@@ -142,7 +142,8 @@ CG_DIR="$REPO_DIR/docker/codegraph"
 CG_STAMP=/Users/Shared/aetherclaude/cache/codegraph-image.sha256
 cg_sum=$(cat "$CG_DIR/Dockerfile" "$CG_DIR/codegraph-run.sh" | shasum -a 256 | cut -d' ' -f1)
 if [ "$(cat "$CG_STAMP" 2>/dev/null || true)" != "$cg_sum" ]; then
-    if sudo -u jeremy -H /opt/homebrew/opt/docker/bin/docker build -q \
+    if sudo -u jeremy -H env DOCKER_HOST=unix:///Users/jeremy/.colima/default/docker.sock \
+           /opt/homebrew/opt/docker/bin/docker build -q \
            -t aetherclaude-codegraph:latest "$CG_DIR" >/dev/null 2>&1; then
         echo "$cg_sum" | sudo -u jeremy tee "$CG_STAMP" >/dev/null
         echo "   rebuilt aetherclaude-codegraph:latest"
