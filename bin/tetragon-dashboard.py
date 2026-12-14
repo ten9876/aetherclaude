@@ -466,13 +466,44 @@ def prune_events_db(path, max_bytes):
         conn.close()
 
 
+# Scanner result tables in events.db keep RESULT_RETENTION_DAYS of rows (by
+# scan_time). They share the file, and so events.db's cap, with `events`.
+RESULT_RETENTION_DAYS = 90
+RESULT_TABLES = ('codeguard_findings', 'prompt_findings', 'prompt_scan_results',
+                 'mcp_scan_results')
+RESULT_PRUNE_BATCH = 20000
+
+
+def prune_result_tables(days=RESULT_RETENTION_DAYS):
+    """Delete scanner results older than `days`, RESULT_PRUNE_BATCH rows per
+    transaction so a pass over a long backlog never holds the write lock
+    for long. Returns {table: rows deleted}."""
+    conn = sqlite3.connect(EVENTS_DB, timeout=30)
+    out = {}
+    try:
+        for table in RESULT_TABLES:
+            out[table] = 0
+            while True:
+                cur = conn.execute(
+                    f'DELETE FROM {table} WHERE id IN (SELECT id FROM {table} '
+                    "WHERE scan_time < datetime('now', ?) LIMIT ?)",
+                    (f'-{int(days)} days', RESULT_PRUNE_BATCH))
+                conn.commit()
+                out[table] += cur.rowcount
+                if cur.rowcount < RESULT_PRUNE_BATCH:
+                    break
+    finally:
+        conn.close()
+    return out
+
+
 def db_pruner():
-    """Every DB_PRUNE_INTERVAL_SECS: the FIFO caps on events.db and
-    eslogger.db (each pruned on its own, so neither source's volume evicts
-    the other's history), and 30 days of posture snapshots. The cap counts
-    the whole file, but only `events` is pruned: sister tables in events.db
-    (codeguard_findings, prompt_findings, mcp_scan_results, …) keep every
-    row and shrink the room left for events."""
+    """Every DB_PRUNE_INTERVAL_SECS: RESULT_RETENTION_DAYS of scanner
+    results, 30 days of posture snapshots, then the FIFO caps on events.db
+    and eslogger.db (each pruned on its own, so neither source's volume
+    evicts the other's history). The cap counts the whole file but prunes
+    only `events`; the retention above keeps the scanner tables from
+    taking its room."""
     while True:
         time.sleep(DB_PRUNE_INTERVAL_SECS)
         # Posture snapshots: keep 30 days regardless of DB size (tiny table,
@@ -483,6 +514,10 @@ def db_pruner():
             conn.commit(); conn.close()
         except Exception:
             pass
+        try:
+            prune_result_tables()
+        except Exception as _e:
+            _log_exc('prune_result_tables', _e, every=3600)
         for path, cap in ((EVENTS_DB, DB_MAX_BYTES), (ESLOGGER_DB, ESLOGGER_DB_MAX_BYTES)):
             try:
                 prune_events_db(path, cap)
@@ -1283,6 +1318,157 @@ _TRACE_BACKFILL_LOOKBACK_SECS = 6 * 3600  # 6 hours
 # typically minutes apart due to the lockfile + 60s webhook debounce).
 _TRACE_BACKFILL_PADDING_SECS = 5
 
+def _exclusive_segments(windows):
+    """{trace_id: [(start, end), ...]} for [(trace_id, start, end)]: the
+    parts of each trace's time window that no other trace's window covers.
+    A row inside two runs' windows can't be placed by time alone, so it is
+    left for its producer's own attribution. Bounds are comparable
+    timestamp strings, inclusive."""
+    out = {}
+    for i, (tid, start, end) in enumerate(windows):
+        segs = [(start, end)] if start <= end else []
+        for j, (_o, o_start, o_end) in enumerate(windows):
+            if j == i:
+                continue
+            nxt = []
+            for a, b in segs:
+                if o_end < a or o_start > b:
+                    nxt.append((a, b))
+                    continue
+                if a < o_start:
+                    nxt.append((a, o_start))
+                if o_end < b:
+                    nxt.append((o_end, b))
+            segs = nxt
+        if segs:
+            out[tid] = segs
+    return out
+
+
+def db_trace_backfill_once(conn):
+    """One correlator cycle on an open events.db connection (see
+    db_trace_backfill_correlator); commits."""
+    cutoff = (datetime.utcnow() - timedelta(seconds=_TRACE_BACKFILL_LOOKBACK_SECS)
+              ).strftime('%Y-%m-%dT%H:%M:%S')
+
+    # Pass 0: un-attribute pre-trace events. The trace's "true
+    # start" is whichever happened first — the WEBHOOK arrival
+    # OR the orchestrator's `agent-run starting` boundary. Both
+    # matter because:
+    #   - Webhook-triggered traces have WEBHOOK first, then orch
+    #     starts a few hundred ms later.
+    #   - Calendar-triggered traces have orch start first, and a
+    #     later webhook can BURST-ADOPT into the running trace.
+    #     The orchestrator activity that predates that webhook
+    #     legitimately belongs to the trace.
+    # Using MIN(webhook_ts, agent_run_starting_ts) as the floor
+    # preserves the orch-pre-webhook activity in burst-adopted
+    # cases, while still cleaning genuinely cross-trace bleed.
+    conn.execute(
+        "UPDATE events SET trace_id = NULL "
+        "WHERE id IN ( "
+        "    SELECT e.id FROM events e "
+        "    JOIN ( "
+        "        SELECT trace_id, "
+        "               MIN(CASE WHEN starts_trace THEN timestamp END) AS true_start "
+        "        FROM ( "
+        "            SELECT trace_id, timestamp, "
+        "                   ( type='WEBHOOK' "
+        "                     OR (source='skill-dispatch' "
+        "                         AND binary_name='skill:agent-run' "
+        "                         AND args='starting') "
+        "                   ) AS starts_trace "
+        "            FROM events "
+        "            WHERE trace_id IS NOT NULL AND LENGTH(trace_id) > 8 "
+        "        ) "
+        "        GROUP BY trace_id "
+        "        HAVING true_start IS NOT NULL "
+        "    ) w ON e.trace_id = w.trace_id "
+        "    WHERE e.timestamp < w.true_start "
+        ")"
+    )
+
+    # Pass 1: expand 8-char prefix trace_ids to full UUIDs. The
+    # tail_orchestrator_skills handler stores the prefix when the
+    # /webhook prefix→full dict misses (e.g. calendar-triggered
+    # runs). Once any other event in the same window arrives with
+    # the full UUID, we can rewrite the prefix to match.
+    prefix_rows = conn.execute(
+        "SELECT DISTINCT trace_id FROM events "
+        "WHERE LENGTH(trace_id) = 8 AND timestamp > ? "
+        "LIMIT 100",
+        (cutoff,)
+    ).fetchall()
+    for (prefix,) in prefix_rows:
+        full_row = conn.execute(
+            "SELECT trace_id FROM events "
+            "WHERE trace_id LIKE ? AND LENGTH(trace_id) > 8 "
+            "LIMIT 1",
+            (prefix + '%',)
+        ).fetchone()
+        if full_row:
+            conn.execute(
+                "UPDATE events SET trace_id = ? WHERE trace_id = ?",
+                (full_row[0], prefix)
+            )
+
+    # Pass 2: time-window claim NULL rows. Each trace's left-
+    # edge floor is the EARLIER of its WEBHOOK row and its
+    # `agent-run starting` row — same reasoning as Pass 0
+    # (burst-adopted webhooks arrive after the orch already
+    # started). Right edge is MAX(timestamp) + 5s for trailing
+    # audit_sink lag. A row is claimed only where one trace's
+    # window covers it (_exclusive_segments), and never a
+    # claude-transcript row: those are attributed by session ID,
+    # so one without a trace is not from a run.
+    traces = conn.execute(
+        "SELECT e.trace_id, MIN(e.timestamp), MAX(e.timestamp), "
+        "       (SELECT MIN(w.timestamp) FROM events w "
+        "        WHERE w.trace_id = e.trace_id AND w.type='WEBHOOK'), "
+        "       (SELECT MIN(s.timestamp) FROM events s "
+        "        WHERE s.trace_id = e.trace_id "
+        "          AND s.source='skill-dispatch' "
+        "          AND s.binary_name='skill:agent-run' "
+        "          AND s.args='starting') "
+        "FROM events e "
+        "WHERE e.trace_id IS NOT NULL AND LENGTH(e.trace_id) > 8 "
+        "  AND e.timestamp > ? "
+        "GROUP BY e.trace_id",
+        (cutoff,)
+    ).fetchall()
+    windows = []
+    for trace_id, t_min, t_max, hook_ts, run_start_ts in traces:
+        try:
+            t_max_dt = datetime.strptime(t_max[:19], '%Y-%m-%dT%H:%M:%S')
+        except ValueError:
+            continue
+        # Floor = earlier of (webhook, run-start). If neither
+        # exists (legacy / non-canonical traces), fall back to
+        # MIN(t) - 5s padding.
+        candidates = [t for t in (hook_ts, run_start_ts) if t]
+        if candidates:
+            start = min(candidates)[:19]
+        else:
+            try:
+                t_min_dt = datetime.strptime(t_min[:19], '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                continue
+            start = (t_min_dt - timedelta(seconds=_TRACE_BACKFILL_PADDING_SECS)
+                     ).strftime('%Y-%m-%dT%H:%M:%S')
+        end = (t_max_dt + timedelta(seconds=_TRACE_BACKFILL_PADDING_SECS)
+               ).strftime('%Y-%m-%dT%H:%M:%S')
+        windows.append((trace_id, start, end))
+    for trace_id, segments in _exclusive_segments(windows).items():
+        for start, end in segments:
+            conn.execute(
+                "UPDATE events SET trace_id = ? "
+                "WHERE trace_id IS NULL AND source != 'claude-transcript' "
+                "  AND timestamp >= ? AND timestamp <= ?",
+                (trace_id, start, end)
+            )
+    conn.commit()
+
+
 def db_trace_backfill_correlator():
     """Backfill NULL trace_ids on rows that fall inside a known trace's time
     window. Also expands 8-char prefix trace_ids (left over from
@@ -1292,8 +1478,9 @@ def db_trace_backfill_correlator():
     Two passes per cycle:
       1. Expand prefix-only IDs (where trace_id is exactly 8 hex chars)
          into the full trace_id from any row whose trace_id LIKE prefix%.
-      2. Time-window claim: for each known trace_id, UPDATE all NULL-trace
-         rows between (min_ts - pad) and (max_ts + pad) for that trace.
+      2. Time-window claim: for each known trace_id, UPDATE the NULL-trace
+         rows between (min_ts - pad) and (max_ts + pad) for that trace that
+         no other trace's window covers, claude-transcript rows excepted.
 
     Runs once per minute. Idempotent — re-claiming an already-correctly-
     tagged row is a no-op."""
@@ -1306,119 +1493,10 @@ def db_trace_backfill_correlator():
         try:
           with db_write_lock:
             conn = sqlite3.connect(EVENTS_DB, timeout=30)
-            cutoff = (datetime.utcnow() - timedelta(seconds=_TRACE_BACKFILL_LOOKBACK_SECS)
-                      ).strftime('%Y-%m-%dT%H:%M:%S')
-
-            # Pass 0: un-attribute pre-trace events. The trace's "true
-            # start" is whichever happened first — the WEBHOOK arrival
-            # OR the orchestrator's `agent-run starting` boundary. Both
-            # matter because:
-            #   - Webhook-triggered traces have WEBHOOK first, then orch
-            #     starts a few hundred ms later.
-            #   - Calendar-triggered traces have orch start first, and a
-            #     later webhook can BURST-ADOPT into the running trace.
-            #     The orchestrator activity that predates that webhook
-            #     legitimately belongs to the trace.
-            # Using MIN(webhook_ts, agent_run_starting_ts) as the floor
-            # preserves the orch-pre-webhook activity in burst-adopted
-            # cases, while still cleaning genuinely cross-trace bleed.
-            conn.execute(
-                "UPDATE events SET trace_id = NULL "
-                "WHERE id IN ( "
-                "    SELECT e.id FROM events e "
-                "    JOIN ( "
-                "        SELECT trace_id, "
-                "               MIN(CASE WHEN starts_trace THEN timestamp END) AS true_start "
-                "        FROM ( "
-                "            SELECT trace_id, timestamp, "
-                "                   ( type='WEBHOOK' "
-                "                     OR (source='skill-dispatch' "
-                "                         AND binary_name='skill:agent-run' "
-                "                         AND args='starting') "
-                "                   ) AS starts_trace "
-                "            FROM events "
-                "            WHERE trace_id IS NOT NULL AND LENGTH(trace_id) > 8 "
-                "        ) "
-                "        GROUP BY trace_id "
-                "        HAVING true_start IS NOT NULL "
-                "    ) w ON e.trace_id = w.trace_id "
-                "    WHERE e.timestamp < w.true_start "
-                ")"
-            )
-
-            # Pass 1: expand 8-char prefix trace_ids to full UUIDs. The
-            # tail_orchestrator_skills handler stores the prefix when the
-            # /webhook prefix→full dict misses (e.g. calendar-triggered
-            # runs). Once any other event in the same window arrives with
-            # the full UUID, we can rewrite the prefix to match.
-            prefix_rows = conn.execute(
-                "SELECT DISTINCT trace_id FROM events "
-                "WHERE LENGTH(trace_id) = 8 AND timestamp > ? "
-                "LIMIT 100",
-                (cutoff,)
-            ).fetchall()
-            for (prefix,) in prefix_rows:
-                full_row = conn.execute(
-                    "SELECT trace_id FROM events "
-                    "WHERE trace_id LIKE ? AND LENGTH(trace_id) > 8 "
-                    "LIMIT 1",
-                    (prefix + '%',)
-                ).fetchone()
-                if full_row:
-                    conn.execute(
-                        "UPDATE events SET trace_id = ? WHERE trace_id = ?",
-                        (full_row[0], prefix)
-                    )
-
-            # Pass 2: time-window claim NULL rows. Each trace's left-
-            # edge floor is the EARLIER of its WEBHOOK row and its
-            # `agent-run starting` row — same reasoning as Pass 0
-            # (burst-adopted webhooks arrive after the orch already
-            # started). Right edge is MAX(timestamp) + 5s for trailing
-            # audit_sink lag.
-            traces = conn.execute(
-                "SELECT e.trace_id, MIN(e.timestamp), MAX(e.timestamp), "
-                "       (SELECT MIN(w.timestamp) FROM events w "
-                "        WHERE w.trace_id = e.trace_id AND w.type='WEBHOOK'), "
-                "       (SELECT MIN(s.timestamp) FROM events s "
-                "        WHERE s.trace_id = e.trace_id "
-                "          AND s.source='skill-dispatch' "
-                "          AND s.binary_name='skill:agent-run' "
-                "          AND s.args='starting') "
-                "FROM events e "
-                "WHERE e.trace_id IS NOT NULL AND LENGTH(e.trace_id) > 8 "
-                "  AND e.timestamp > ? "
-                "GROUP BY e.trace_id",
-                (cutoff,)
-            ).fetchall()
-            for trace_id, t_min, t_max, hook_ts, run_start_ts in traces:
-                try:
-                    t_max_dt = datetime.strptime(t_max[:19], '%Y-%m-%dT%H:%M:%S')
-                except ValueError:
-                    continue
-                # Floor = earlier of (webhook, run-start). If neither
-                # exists (legacy / non-canonical traces), fall back to
-                # MIN(t) - 5s padding.
-                candidates = [t for t in (hook_ts, run_start_ts) if t]
-                if candidates:
-                    start = min(candidates)[:19]
-                else:
-                    try:
-                        t_min_dt = datetime.strptime(t_min[:19], '%Y-%m-%dT%H:%M:%S')
-                    except ValueError:
-                        continue
-                    start = (t_min_dt - timedelta(seconds=_TRACE_BACKFILL_PADDING_SECS)
-                             ).strftime('%Y-%m-%dT%H:%M:%S')
-                end = (t_max_dt + timedelta(seconds=_TRACE_BACKFILL_PADDING_SECS)
-                       ).strftime('%Y-%m-%dT%H:%M:%S')
-                conn.execute(
-                    "UPDATE events SET trace_id = ? "
-                    "WHERE trace_id IS NULL "
-                    "  AND timestamp >= ? AND timestamp <= ?",
-                    (trace_id, start, end)
-                )
-            conn.commit()
-            conn.close()
+            try:
+                db_trace_backfill_once(conn)
+            finally:
+                conn.close()
         except Exception as e:
             # Don't kill the thread on a transient DB lock. Surface the
             # exception type to stderr so non-transient breakage (logic
@@ -1428,9 +1506,56 @@ def db_trace_backfill_correlator():
             except Exception:
                 pass
 
+ORCH_LOCK_FMT = '/tmp/aetherclaude-{}.lock'
+ACTIVE_TRACE_PREFIX = '/Users/aetherclaude/state/active-trace-id.'
+
+
+def _orchestrator_alive(lock_key):
+    """True while the run-agent.sh run for lock_key is alive: it writes its
+    PID to its lockfile before publishing active-trace-id.<lock_key> and
+    removes both on exit. A run that died without its EXIT trap (power
+    loss, SIGKILL) leaves no lockfile (/tmp is cleared at boot) or a dead
+    PID."""
+    try:
+        with open(ORCH_LOCK_FMT.format(lock_key)) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _live_active_traces():
+    """(trace IDs of live runs, the most recently published one) from the
+    active-trace-id.<lock_key> files, registering each prefix → full ID.
+    Files whose run is gone are ignored."""
+    import glob
+    current, best, best_mtime = set(), None, 0
+    for p in glob.glob(ACTIVE_TRACE_PREFIX + '*'):
+        try:
+            if not _orchestrator_alive(p[len(ACTIVE_TRACE_PREFIX):]):
+                continue
+            with open(p) as f:
+                content = f.read().strip()
+            if not content:
+                continue
+            current.add(content)
+            # Register the prefix→full mapping for every active
+            # orch so tail_orchestrator_skills can resolve any
+            # [xxxxxxxx] from any concurrent run.
+            if len(content) >= 8:
+                _trace_prefix_to_full[content[:8]] = content
+            mt = os.path.getmtime(p)
+            if mt > best_mtime:
+                best_mtime, best = mt, content
+        except OSError:
+            continue
+    return current, best
+
+
 def track_active_trace():
-    """Mirror /Users/aetherclaude/state/active-trace-id.<lock_key> files
-    into _trace_prefix_to_full + _active_trace_id. Each running
+    """Mirror the active-trace-id.<lock_key> files of live runs into
+    _trace_prefix_to_full + _active_trace_id. Each running
     orchestrator writes its own per-key file; multiple may exist
     concurrently when parallel webhooks for different issues are running.
 
@@ -1438,39 +1563,17 @@ def track_active_trace():
     fallback in append_event for events lacking explicit trace_id):
     pick the most-recently-modified file. Under heavy parallel load
     this fallback gets noisier, but the explicit per-source stamping
-    (DC via active-trace, claude-transcript via issue-number lookup,
+    (DC via active-trace, claude-transcript via session ID,
     MCP via process env) carries most of the load.
 
     Runs every 2s.
     """
     global _active_trace_id, _active_trace_started_ts
-    import glob
     last_seen_set = set()
     while True:
         time.sleep(2)
         try:
-            paths = glob.glob('/Users/aetherclaude/state/active-trace-id.*')
-            current_set = set()
-            best_mtime = 0
-            best_content = None
-            for p in paths:
-                try:
-                    with open(p) as f:
-                        content = f.read().strip()
-                    if not content:
-                        continue
-                    current_set.add(content)
-                    # Register the prefix→full mapping for every active
-                    # orch so tail_orchestrator_skills can resolve any
-                    # [xxxxxxxx] from any concurrent run.
-                    if len(content) >= 8:
-                        _trace_prefix_to_full[content[:8]] = content
-                    mt = os.path.getmtime(p)
-                    if mt > best_mtime:
-                        best_mtime = mt
-                        best_content = content
-                except (FileNotFoundError, OSError):
-                    continue
+            current_set, best_content = _live_active_traces()
             if best_content and best_content != _active_trace_id:
                 _active_trace_id = best_content
                 _active_trace_started_ts = time.time()
@@ -3840,7 +3943,8 @@ def scan_rings():
                 # review (source='pr'). PR scans never touch validation.log,
                 # so counting findings from the log misses all of them.
                 #
-                # r6_findings is the lifetime total the scanner tile reports.
+                # r6_findings is the total the scanner tile reports: the last
+                # RESULT_RETENTION_DAYS days (older rows are pruned).
                 # r6_findings_24h feeds compute_posture, which re-derives every
                 # status from 24h windows, and counts gate findings only: a PR
                 # finding is about a contributor's code, not the agent's, and
@@ -13375,18 +13479,15 @@ a{{color:#0a6aba}}
             # parallel orchestrator (no burst, no adopt).
             trace_id = None
             adopted_running = False
-            lockfile = f'/tmp/aetherclaude-{lock_key}.lock'
-            active_trace_path = f'/Users/aetherclaude/state/active-trace-id.{lock_key}'
+            active_trace_path = ACTIVE_TRACE_PREFIX + lock_key
             try:
-                with open(lockfile) as _lf:
-                    pid = int(_lf.read().strip())
-                os.kill(pid, 0)
-                with open(active_trace_path) as _tf:
-                    running = _tf.read().strip()
-                if running and len(running) > 8:
-                    trace_id = running
-                    adopted_running = True
-            except (FileNotFoundError, ProcessLookupError, ValueError, PermissionError):
+                if _orchestrator_alive(lock_key):
+                    with open(active_trace_path) as _tf:
+                        running = _tf.read().strip()
+                    if running and len(running) > 8:
+                        trace_id = running
+                        adopted_running = True
+            except OSError:
                 pass
             if not trace_id:
                 trace_id = self.headers.get('X-GitHub-Delivery') or str(uuid.uuid4())
