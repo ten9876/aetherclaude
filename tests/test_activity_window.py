@@ -54,8 +54,6 @@ def main():
     for t, ty in ((END - 95 * 900, 'EXEC'), (END - 95 * 900 + 10, 'BLOCK'), (END, 'EXEC'),
                   (END - 96 * 900, 'EXEC'), (END + 900, 'EXEC')):
         c.execute("INSERT INTO events VALUES (?,?,?,?,?,'')", (sqlt(t), ty, '', 'x', ''))
-    for i in range(50):       # OS telemetry: not part of the agent events line
-        c.execute("INSERT INTO events VALUES (?,?,?,?,?,'')", (sqlt(END + i), 'FORK', '', 'eslogger', ''))
     iso = lambda t: td.time.strftime('%Y-%m-%dT%H:%M:%S.000Z', td.time.gmtime(t))
     # Old history re-imported into the window: counted on its own date (outside).
     for i in range(30):
@@ -82,7 +80,7 @@ def main():
     check("96 buckets, first 23 h 45 m before the end", len(a) == 96
           and a[0]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END - 95 * 900))
           and a[-1]['t'] == td.time.strftime('%Y-%m-%dT%H:%M:00Z', td.time.gmtime(END)), a[0]['t'])
-    check("counts from that span only, eslogger left out", (a[0]['events'], a[0]['blocked'], a[-1]['events'],
+    check("counts from that span only", (a[0]['events'], a[0]['blocked'], a[-1]['events'],
                                           sum(b['events'] for b in a)) == (2, 1, 1, 4), str(a[-1]))
     check("a late-stored event counts where it happened, re-imported history does not",
           a[-11]['events'] == 1 and a[-12]['events'] == 0 and a[-10]['events'] == 0, str(a[-12:-9]))

@@ -375,7 +375,7 @@ def collect_orchestration() -> list[dict[str, Any]]:
         "git-credential-app-token.py": "Git credential helper backed by App token",
         "refresh-claude-token.sh": "Anthropic OAuth refresh helper",
         "tetragon-dashboard.py": "Dashboard — single-file stdlib HTTP server + UI",
-        "eslogger-bridge.py": "Bridges eslogger telemetry into events.db",
+        "eslogger-bridge.py": "Bridges eslogger telemetry into eslogger.db",
         "skill-scanner-with-packs.sh": "Skill Scanner wrapper",
         "skills-to-prompts-json.py": "Skill -> prompt converter for dashboard preview",
         "batch-triage.sh": "Periodic stale-issue triage",

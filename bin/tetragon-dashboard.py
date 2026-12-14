@@ -60,6 +60,13 @@ def coerce_ms_iso(s):
 AETHERCLAUDE_UID = 965
 MAX_EVENTS = 5000
 EVENTS_DB = '/Users/aetherclaude/data/events.db'
+# eslogger's per-process telemetry (fork/exec/exit/unlink of every process
+# under the agent UID) runs to ~1M rows a day against ~15k for every other
+# source together. It has its own database and size cap so that volume never
+# evicts the other sources' history from events.db. Its rows carry no trace:
+# process events are per-UID, not per-run.
+ESLOGGER_DB = '/Users/aetherclaude/data/eslogger.db'
+ESLOGGER_SOURCE = 'eslogger'
 ISSUE_ACTIONS_DB = '/Users/aetherclaude/data/issue-actions.db'
 REFRESH_INTERVAL_MS = 3000
 TOKEN_REFRESH_SECS = 30
@@ -418,18 +425,54 @@ def _agent_walk_publish(entry):
                 except _queue_mod.Full:
                     pass
 
-DB_MAX_BYTES = 1024 * 1024 * 1024   # 1 GiB FIFO cap on events.db
+DB_MAX_BYTES = 1024 * 1024 * 1024           # 1 GiB FIFO cap on events.db
+ESLOGGER_DB_MAX_BYTES = 1024 * 1024 * 1024  # 1 GiB FIFO cap on eslogger.db
 DB_PRUNE_INTERVAL_SECS = 300         # check every 5 min
 DB_PRUNE_FRACTION = 0.10             # drop oldest 10% when over cap
 
+
+def _events_db_for(source):
+    """The database that holds `events` rows from `source`."""
+    return ESLOGGER_DB if source == ESLOGGER_SOURCE else EVENTS_DB
+
+
+def _db_live_bytes(conn):
+    """Bytes in use: pages minus the freelist. The file itself doesn't shrink
+    after a DELETE; freed pages are reused by later inserts."""
+    page = conn.execute('PRAGMA page_size').fetchone()[0]
+    pages = conn.execute('PRAGMA page_count').fetchone()[0]
+    free = conn.execute('PRAGMA freelist_count').fetchone()[0]
+    return (pages - free) * page
+
+
+def prune_events_db(path, max_bytes):
+    """FIFO cap on one database's `events` table: when its live pages exceed
+    max_bytes, drop the oldest DB_PRUNE_FRACTION of rows (at least 1000).
+    No VACUUM: the freed pages are reused, so the file stays near the cap
+    and the batch writer is never locked out for a rebuild. Returns the
+    number of rows dropped."""
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        if _db_live_bytes(conn) < max_bytes:
+            return 0
+        total = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        drop_n = max(int(total * DB_PRUNE_FRACTION), 1000)
+        cur = conn.execute(
+            'DELETE FROM events WHERE id IN '
+            '(SELECT id FROM events ORDER BY id LIMIT ?)', (drop_n,))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def db_pruner():
-    """Enforce a 1 GiB FIFO cap on events.db. When the file exceeds the cap,
-    drop the oldest 10% of rows from `events` and VACUUM to reclaim disk
-    space. Sister tables (codeguard_findings, mcp_scan_results, etc.) are
-    tiny and untouched. VACUUM acquires an exclusive lock briefly; writes
-    during that window will queue or be lost (acceptable — the loss is
-    bounded by the 5-second flush cadence)."""
-    import os
+    """Every DB_PRUNE_INTERVAL_SECS: the FIFO caps on events.db and
+    eslogger.db (each pruned on its own, so neither source's volume evicts
+    the other's history), and 30 days of posture snapshots. The cap counts
+    the whole file, but only `events` is pruned: sister tables in events.db
+    (codeguard_findings, prompt_findings, mcp_scan_results, …) keep every
+    row and shrink the room left for events."""
     while True:
         time.sleep(DB_PRUNE_INTERVAL_SECS)
         # Posture snapshots: keep 30 days regardless of DB size (tiny table,
@@ -440,26 +483,43 @@ def db_pruner():
             conn.commit(); conn.close()
         except Exception:
             pass
-        try:
-            sz = os.path.getsize(EVENTS_DB)
-            if sz < DB_MAX_BYTES:
-                continue
-            conn = sqlite3.connect(EVENTS_DB)
+        for path, cap in ((EVENTS_DB, DB_MAX_BYTES), (ESLOGGER_DB, ESLOGGER_DB_MAX_BYTES)):
             try:
-                total = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
-                drop_n = max(int(total * DB_PRUNE_FRACTION), 1000)
-                conn.execute(
-                    'DELETE FROM events WHERE id IN '
-                    '(SELECT id FROM events ORDER BY id LIMIT ?)',
-                    (drop_n,)
-                )
-                conn.commit()
-                conn.execute('VACUUM')
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception:
-            pass
+                prune_events_db(path, cap)
+            except Exception as _e:
+                _log_exc('db_pruner', _e, every=3600)
+
+
+_EVENT_INSERT_SQL = ('INSERT INTO events (timestamp, type, uid, binary_name, args, policy, '
+                     'is_agent, source, trace_id) VALUES (?,?,?,?,?,?,?,?,?)')
+
+
+def _event_row(e):
+    # eslogger rows are stored without a trace (see ESLOGGER_DB).
+    return (e.get('time', ''), e.get('type', ''), e.get('uid', ''),
+            e.get('binary', ''), e.get('args', ''), e.get('policy', ''),
+            e.get('is_agent', False), e.get('source', ''),
+            None if e.get('source') == ESLOGGER_SOURCE else e.get('trace_id'))
+
+
+def db_write_batch(batch):
+    """Insert queued events, each into the database for its source. A
+    failure on one database doesn't drop the other's rows."""
+    by_db = {}
+    for e in batch:
+        by_db.setdefault(_events_db_for(e.get('source')), []).append(e)
+    for path, entries in by_db.items():
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute('PRAGMA synchronous=NORMAL')
+            except sqlite3.Error:
+                pass
+            conn.executemany(_EVENT_INSERT_SQL, [_event_row(e) for e in entries])
+            conn.commit()
+            conn.close()
+        except Exception as _e:
+            _log_exc('db_batch_writer', _e)
 
 
 def db_batch_writer():
@@ -471,21 +531,71 @@ def db_batch_writer():
                 continue
             batch = db_write_queue.copy()
             db_write_queue.clear()
-        try:
-            conn = sqlite3.connect(EVENTS_DB)
-            try:
-                conn.execute('PRAGMA synchronous=NORMAL')
-            except sqlite3.Error:
-                pass
-            conn.executemany(
-                'INSERT INTO events (timestamp, type, uid, binary_name, args, policy, is_agent, source, trace_id) VALUES (?,?,?,?,?,?,?,?,?)',
-                [(e.get('time',''), e.get('type',''), e.get('uid',''),
-                  e.get('binary',''), e.get('args',''), e.get('policy',''),
-                  e.get('is_agent', False), e.get('source',''), e.get('trace_id')) for e in batch]
-            )
-            conn.commit()
-            conn.close()
-        except Exception as _e: _log_exc('db_batch_writer', _e)
+        db_write_batch(batch)
+
+
+def init_eslogger_db():
+    """Create eslogger.db: the `events` columns, WAL, and only the indexes
+    its readers use (the Ring 3 modal filters by type; created_at for time
+    ranges). No source/trace/agent indexes: every row is eslogger's and
+    none has a trace."""
+    conn = sqlite3.connect(ESLOGGER_DB)
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('''CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT,
+            type TEXT,
+            uid INTEGER,
+            binary_name TEXT,
+            args TEXT,
+            policy TEXT,
+            is_agent BOOLEAN,
+            source TEXT,
+            trace_id TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_type ON events(type)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_created ON events(created_at)')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_eslogger_rows():
+    """Move eslogger rows out of events.db into eslogger.db: copy (keeping
+    ids, dropping trace stamps), check every row arrived, delete, VACUUM.
+    Called at startup before any writer thread runs; returns the number of
+    rows moved, 0 (one indexed COUNT) once events.db has none. Rerunnable:
+    INSERT OR IGNORE on the kept ids completes a copy that was interrupted
+    before the delete."""
+    conn = sqlite3.connect(EVENTS_DB, timeout=60)
+    try:
+        n = conn.execute('SELECT COUNT(*) FROM events WHERE source=?',
+                         (ESLOGGER_SOURCE,)).fetchone()[0]
+        if not n:
+            return 0
+        conn.execute('ATTACH DATABASE ? AS es', (ESLOGGER_DB,))
+        conn.execute(
+            'INSERT OR IGNORE INTO es.events (id, timestamp, type, uid, binary_name, '
+            'args, policy, is_agent, source, created_at) '
+            'SELECT id, timestamp, type, uid, binary_name, args, policy, is_agent, '
+            'source, created_at FROM main.events WHERE source=?', (ESLOGGER_SOURCE,))
+        conn.commit()
+        missing = conn.execute(
+            'SELECT COUNT(*) FROM main.events m WHERE m.source=? AND NOT EXISTS '
+            '(SELECT 1 FROM es.events e WHERE e.id=m.id AND e.source=m.source '
+            'AND e.created_at IS m.created_at)', (ESLOGGER_SOURCE,)).fetchone()[0]
+        if missing:
+            raise RuntimeError(f'{missing} of {n} eslogger rows not copied; kept in events.db')
+        conn.execute('DELETE FROM main.events WHERE source=?', (ESLOGGER_SOURCE,))
+        conn.commit()
+        conn.execute('DETACH DATABASE es')
+        conn.execute('VACUUM')
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        return n
+    finally:
+        conn.close()
 
 def init_db():
     conn = sqlite3.connect(EVENTS_DB)
@@ -1095,40 +1205,43 @@ def galileo_forward(entry):
                 print(f'galileo_forward: terminate failed ({_te})', file=sys.stderr)
 
 def load_memory_buffer():
-    """Load newest 10,000 events from SQLite into memory buffer on startup."""
-    try:
-        conn = sqlite3.connect(EVENTS_DB)
-        cursor = conn.execute(
-            'SELECT timestamp, type, uid, binary_name, args, policy, is_agent, source, trace_id FROM events ORDER BY id DESC LIMIT ?',
-            (MEMORY_BUFFER_MAX,))
-        rows = cursor.fetchall()
-        conn.close()
-        entries = [{'time': r[0], 'type': r[1], 'uid': r[2], 'binary': r[3],
-                    'args': r[4], 'policy': r[5], 'is_agent': bool(r[6]), 'source': r[7],
-                    'trace_id': r[8]}
-                   for r in reversed(rows)]  # oldest first
-        with memory_lock:
-            memory_buffer.extend(entries)
-        print(f"Loaded {len(entries)} events from DB into memory buffer")
-    except Exception as e:
-        print(f"Warning: could not load memory buffer from DB: {e}")
+    """Load the newest MEMORY_BUFFER_MAX events from events.db and
+    eslogger.db into the memory buffer on startup, merged by the time they
+    were stored (Ring 3's counters read eslogger's share from the buffer)."""
+    merged = []
+    for path in (EVENTS_DB, ESLOGGER_DB):
+        try:
+            conn = sqlite3.connect(path)
+            rows = conn.execute(
+                'SELECT created_at, timestamp, type, uid, binary_name, args, policy, is_agent, '
+                'source, trace_id FROM events ORDER BY id DESC LIMIT ?',
+                (MEMORY_BUFFER_MAX,)).fetchall()
+            conn.close()
+            merged.extend(reversed(rows))   # oldest first within each database
+        except Exception as e:
+            print(f"Warning: could not load memory buffer from {path}: {e}")
+    merged.sort(key=lambda r: r[0] or '')  # stable: keeps id order within a second
+    entries = [{'time': r[1], 'type': r[2], 'uid': r[3], 'binary': r[4],
+                'args': r[5], 'policy': r[6], 'is_agent': bool(r[7]), 'source': r[8],
+                'trace_id': r[9]}
+               for r in merged[-MEMORY_BUFFER_MAX:]]
+    with memory_lock:
+        memory_buffer.extend(entries)
+    print(f"Loaded {len(entries)} events from DB into memory buffer")
 
 def db_insert_event(entry):
     try:
-        conn = sqlite3.connect(EVENTS_DB)
-        conn.execute(
-            'INSERT INTO events (timestamp, type, uid, binary_name, args, policy, is_agent, source, trace_id) VALUES (?,?,?,?,?,?,?,?,?)',
-            (entry.get('time',''), entry.get('type',''), entry.get('uid',''),
-             entry.get('binary',''), entry.get('args',''), entry.get('policy',''),
-             entry.get('is_agent', False), entry.get('source',''), entry.get('trace_id'))
-        )
+        conn = sqlite3.connect(_events_db_for(entry.get('source')))
+        conn.execute(_EVENT_INSERT_SQL, _event_row(entry))
         conn.commit()
         conn.close()
     except Exception as _e: _log_exc('db_insert_event', _e)
 
 def db_query_events(limit=1000, source=None, event_type=None):
+    """Newest events, oldest first. eslogger's are only returned when asked
+    for by source (they live in ESLOGGER_DB)."""
     try:
-        conn = sqlite3.connect(EVENTS_DB)
+        conn = sqlite3.connect(_events_db_for(source))
         query = 'SELECT timestamp, type, uid, binary_name, args, policy, is_agent, source, trace_id FROM events'
         params = []
         conditions = []
@@ -1392,13 +1505,16 @@ def db_purge_if_needed(max_gb=250):
     except Exception as _e: _log_exc('db_purge_if_needed', _e)
 
 def db_count():
-    try:
-        conn = sqlite3.connect(EVENTS_DB)
-        count = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
-        conn.close()
-        return count
-    except:
-        return 0
+    """Stored events across events.db and eslogger.db."""
+    count = 0
+    for path in (EVENTS_DB, ESLOGGER_DB):
+        try:
+            conn = sqlite3.connect(path)
+            count += conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            conn.close()
+        except Exception:
+            pass
+    return count
 
 def sh(cmd):
     try: return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, timeout=5).decode().strip()
@@ -2675,12 +2791,9 @@ def active_jobs_poller():
 # datetimes ('YYYY-MM-DD HH:MM:SS', UTC), lower inclusive, upper exclusive.
 ACTIVITY_WINDOW_DAYS = 7
 _activity_window_cache = {}      # window end -> (built at, payload), bounded
-# The "agent events" line counts the agent's and its tooling's events.
-# eslogger's per-process telemetry (fork/exit/unlink of every process under
-# the agent UID, the dashboard's own shell-outs included) runs to ~1M rows a
-# day against ~15k for every other source together; it is Ring 3's series,
-# and on this chart it would flatten the rest of the day to the baseline.
-ACTIVITY_LINE_EXCLUDE_SQL = "source!='eslogger'"
+# The "agent events" line counts the agent's and its tooling's events: every
+# row in events.db. eslogger's per-process telemetry is Ring 3's series and
+# lives in ESLOGGER_DB, so it never reaches this chart.
 
 
 def _activity_counts(conn, w0, w1):
@@ -2696,8 +2809,8 @@ def _activity_counts(conn, w0, w1):
         "COUNT(*), SUM(CASE WHEN type='BLOCK' OR policy='domain-filter' THEN 1 ELSE 0 END) "
         "FROM (SELECT CASE WHEN timestamp GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:*' "
         "THEN replace(substr(timestamp,1,19),'T',' ') ELSE created_at END AS et, type, policy "
-        "FROM events WHERE created_at>=? AND created_at<datetime(?,'+1 hour') AND "
-        + ACTIVITY_LINE_EXCLUDE_SQL + ") WHERE et>=? AND et<? GROUP BY 1", (w0, w1, w0, w1))}
+        "FROM events WHERE created_at>=? AND created_at<datetime(?,'+1 hour')"
+        ") WHERE et>=? AND et<? GROUP BY 1", (w0, w1, w0, w1))}
 
 
 def _activity_codeguard_marks(conn, w0, w1):
@@ -12258,7 +12371,7 @@ a{{color:#0a6aba}}
             self._send_json(d)
         elif self.path.startswith('/api/ring-events'):
             # Per-ring "show me recent events" endpoint backing the
-            # showRingEvents() modal. Queries events.db directly (not the
+            # showRingEvents() modal. Queries the source's database (not the
             # in-memory ring buffer) so a dashboard restart doesn't clear
             # the modal contents.
             #
@@ -12299,7 +12412,7 @@ a{{color:#0a6aba}}
                         where_parts.append('type = ?')
                         sql_args.append(type_filter)
                     where_sql = ' AND '.join(where_parts)
-                    conn = sqlite3.connect(EVENTS_DB)
+                    conn = sqlite3.connect(_events_db_for(source))
                     rows = conn.execute(
                         'SELECT timestamp, type, uid, binary_name, args, policy, is_agent, source, trace_id '
                         f'FROM events WHERE {where_sql} ORDER BY id DESC LIMIT ?',
@@ -13496,6 +13609,13 @@ a{{color:#0a6aba}}
 def main():
     p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');a=p.parse_args()
     init_db()
+    init_eslogger_db()
+    try:
+        moved = migrate_eslogger_rows()
+        if moved:
+            print(f'Moved {moved} eslogger events from events.db to eslogger.db')
+    except Exception as _e:
+        _log_exc('migrate_eslogger_rows', _e)
     load_memory_buffer()
     threading.Thread(target=tail_nftables_log,daemon=True).start()
     threading.Thread(target=tail_sessions,daemon=True).start()
