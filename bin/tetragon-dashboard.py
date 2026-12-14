@@ -3144,12 +3144,13 @@ def eslogger_watch():
 
 # ── Codegraph freshness watch ───────────────────────────────────────────
 # The code graph (security triage's boundary signal, the Cartographer overlay
-# that seeds Antares) is rebuilt by com.aetherclaude.codegraph-refresh when
-# AetherSDR's HEAD moves and nightly. A failed refresh leaves the previous
-# graph in place, so a broken job looks like a quiet one. Behind HEAD with
-# the job's last run failed, or behind HEAD and older than CODEGRAPH_MAX_AGE,
-# raises a critical alert and turns the scanners control red once it has
-# lasted CODEGRAPH_GRACE (a refresh takes ~45 min).
+# that seeds Antares) is rebuilt nightly at 03:00 PT by
+# com.aetherclaude.codegraph-refresh, so during the day it is normally behind
+# HEAD. A failed refresh leaves the previous graph in place, so a broken job
+# looks like a quiet one. Behind HEAD with the job's last run failed, or
+# behind HEAD and older than CODEGRAPH_MAX_AGE (a missed night), raises a
+# critical alert and turns the scanners control red once it has lasted
+# CODEGRAPH_GRACE (a refresh takes ~45 min).
 CODEGRAPH_REFRESH_JOB = 'system/com.aetherclaude.codegraph-refresh'
 CODEGRAPH_SRC = '/Users/aetherclaude/workspace/AetherSDR'
 CODEGRAPH_CHECK_SECS = 300

@@ -88,11 +88,6 @@
   </dict>
 
   <!--
-    Run once at load too, so a fresh deploy (no codegraph.db yet)
-    produces a usable db within seconds rather than waiting until the
-    next 03:00 window. Set false if you'd rather wait.
-  -->
-  <!--
     Deliberately no RunAtLoad. At boot this fires before local.colima has
     finished bringing its VM up, so `docker run` fails with "Cannot connect
     to the Docker daemon" and the job burns an exit 1 on every restart —
