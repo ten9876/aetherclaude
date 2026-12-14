@@ -7,8 +7,12 @@
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>/usr/local/bin/pf-stats.sh</string>
+        <string>/Users/Shared/aetherclaude/bin/pf-stats.sh</string>
     </array>
+    <key>StandardOutPath</key>
+    <string>/Users/Shared/aetherclaude/logs/pf-stats.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/Shared/aetherclaude/logs/pf-stats.log</string>
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>

@@ -9,8 +9,10 @@ pass out quick proto tcp from any to 127.0.0.1 user 965
 # IPv6 service the agent dials is allowed.
 pass out quick inet6 proto tcp from any to ::1 user 965
 
-# Allow DNS (Cloudflare, Google, Quad9, router)
-pass out quick proto udp from any to { 1.1.1.1 8.8.8.8 9.9.9.9 192.168.95.1 } port 53 user 965
+# Allow DNS: the resolvers /etc/resolv.conf lists (OpenDNS, from DHCP), which
+# Go programs such as cloudflared query directly instead of going through the
+# system resolver; public fallbacks; the router. TCP for truncated replies.
+pass out quick proto { udp tcp } from any to { 1.1.1.1 8.8.8.8 9.9.9.9 192.168.95.1 208.67.222.222 208.67.220.220 2620:119:35::35 2620:119:53::53 } port 53 user 965
 
 # NTP time sync (UDP 123) — Ubuntu/Canonical NTP (ntp.ubuntu.com →
 # 185.125.190.x / 91.189.9x). A uid-965 client was retrying time sync and

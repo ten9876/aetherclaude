@@ -6192,7 +6192,7 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
 
 <section id="view-ops">
 <div class="rings">
-<div class="ring ok clickable" id="ring1" onclick="showRingEvents('nftables','Ring 1: Firewall','Kernel-level packet filtering by UID — blocked outbound connections')"><span class="num">1 &gt;</span><span class="status green"></span>
+<div class="ring ok clickable" id="ring1" onclick="showRingEvents('pf','Ring 1: Firewall','Kernel-level packet filtering by UID — blocked outbound connections')"><span class="num">1 &gt;</span><span class="status green"></span>
 <div class="name">Firewall</div><div class="value" id="r1v">0</div><div class="detail">packets blocked</div></div>
 
 <div class="ring ok clickable" id="ring2" onclick="showRingEvents('tinyproxy','Ring 2: Web Proxy — denied connections','Last 100 HTTPS connections rejected by the domain allowlist (allowed connections omitted)',{policy:'domain-filter'})"><span class="num">2 &gt;</span><span class="status green"></span>
@@ -6940,7 +6940,7 @@ function renderExec(d){
   // Control chips — server-derived posture statuses, existing drill-down modals
   const tools=s.tools||{};
   const ctls=[
-    ['r1','Firewall',(r.r1_packets_blocked||0)+' blocked',"showRingEvents('nftables','Firewall','Kernel-level packet filtering by UID — blocked outbound connections')"],
+    ['r1','Firewall',(r.r1_packets_blocked||0)+' blocked',"showRingEvents('pf','Firewall','Kernel-level packet filtering by UID — blocked outbound connections')"],
     ['r2','Web Proxy',(r.r2_denied||0)+' denied',"showRingEvents('tinyproxy','Web Proxy — denied connections','HTTPS connections rejected by the domain allowlist',{policy:'domain-filter'})"],
     ['r3','OS Isolation',fmtCompact(r.r3_es_events||0)+' events',"showRingEvents('eslogger','OS Isolation','Process executions under the agent UID',{type:'EXEC'})"],
     ['r4','Agent Sandbox',(r.r4_sandboxed_runs||0)+' runs','showRing4()'],
@@ -8074,7 +8074,7 @@ setInterval(refresh,REFRESH_MS);refresh();
 <p>All security events are interleaved in a single scrolling feed, each tagged with a source label and color-coded for rapid scanning:</p>
 <ul>
 <li><strong style="color:#27a86f">Agent</strong> (green): AetherClaude UID 965 process activity</li>
-<li><strong style="color:#e8506a">Firewall</strong> (red): nftables BLOCK events with destination details</li>
+<li><strong style="color:#e8506a">Firewall</strong> (red): pf BLOCK events with destination details</li>
 <li><strong style="color:#21a184">Proxy</strong> (teal): tinyproxy allowed/denied domain connections</li>
 <li><strong style="color:#e85578">CodeGuard</strong> (pink): DefenseClaw scan results and blocks</li>
 <li><strong style="color:#a878e0">MCP</strong> (purple): GitHub API operations and content validation</li>
