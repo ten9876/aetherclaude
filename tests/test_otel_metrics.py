@@ -165,6 +165,22 @@ def main():
     charted = {m for spec, *_ in plan for m in re.findall(r"data\('(aetherclaude\.[a-z0-9_.]+)'", spec['programText'])}
     check('O11y dashboard charts only metrics the dashboard exports', charted <= exported, str(charted - exported))
 
+    rt = td._route_template
+    check('route template: ids and query strings stripped',
+          rt('/api/agent-walk/1f2e3d4c?trace=abc') == '/api/agent-walk/{id}'
+          and rt('/api/prs') == '/api/prs' and rt('/') == '/' and rt('/issue/7880/x') == '/issue/{id}/x'
+          and rt('/a/b/c/d/e/f') == '/a/b/c/d'
+          and rt('/api/x/15358b8f-80e5-4983-b32a-a1d1a63804ca') == '/api/x/{id}',
+          str([rt('/api/agent-walk/1f2e3d4c?trace=abc'), rt('/issue/7880/x')]))
+    calls = []
+
+    class _Req:
+        path = '/api/prs?x=1'
+
+    td._dash_tracer = None
+    wrapped = td._traced_request(lambda self: calls.append(self.path) or 'served', 'GET')
+    check('request wrapper is transparent when tracing is off', wrapped(_Req()) == 'served' and calls == ['/api/prs?x=1'])
+
     if _FAILED:
         print(f"\n{len(_FAILED)} failure(s): {', '.join(_FAILED)}")
         sys.exit(1)

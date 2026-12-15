@@ -1251,7 +1251,15 @@ def galileo_forward(entry):
         print(f'galileo_forward: SDK unavailable ({e})', file=sys.stderr)
         return None
     logger = None
+    otel_token = None
     try:
+        # Its own trace: the SDK parents under the current span, and this
+        # process also traces its HTTP requests.
+        try:
+            from opentelemetry import context as _otel_context
+            otel_token = _otel_context.attach(_otel_context.Context())
+        except Exception:
+            otel_token = None
         flow = entry.get('flow', 'other')
         ref = entry.get('ref', '')
         status = entry.get('status', 'ok')
@@ -1338,6 +1346,11 @@ def galileo_forward(entry):
                 logger.terminate()
             except Exception as _te:
                 print(f'galileo_forward: terminate failed ({_te})', file=sys.stderr)
+        if otel_token is not None:
+            try:
+                _otel_context.detach(otel_token)
+            except Exception:
+                pass
 
 def load_memory_buffer():
     """Load the newest MEMORY_BUFFER_MAX events from events.db and
@@ -13902,6 +13915,82 @@ a{{color:#0a6aba}}
         self.wfile.write(raw.encode())
     def log_message(self,*a):pass
 
+# --- Request tracing for Splunk APM (service aetherclaude-dashboard) --------
+# One SERVER span per HTTP request, named by method and route template (ids
+# and query strings stripped, so names stay few), with the status code. No
+# headers, query strings or bodies are recorded. The tracer provider is private
+# to the dashboard, not the global one, and has an explicit resource: the
+# Agent Observability SDK in this process takes its service name from
+# OTEL_SERVICE_NAME, and its traces stay separate. Fail-open: without the
+# OpenTelemetry SDK, requests are served untraced.
+DASH_TRACES_URL = os.environ.get('AETHERCLAUDE_OTLP_TRACES_URL', 'http://127.0.0.1:4318/v1/traces')
+_dash_tracer = None
+_ROUTE_ID_RE = re.compile(r'^(?:\d+|[0-9a-fA-F]{7,}|[0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{24,})$')
+
+
+def _route_template(path):
+    """'/api/agent-walk/1f2e3d4c?x=1' -> '/api/agent-walk/{id}' (at most 4 segments)."""
+    segs = [seg for seg in (path or '/').split('?', 1)[0].split('#', 1)[0].split('/') if seg][:4]
+    return '/' + '/'.join('{id}' if _ROUTE_ID_RE.match(seg) else seg for seg in segs)
+
+
+def _init_dashboard_tracing():
+    global _dash_tracer
+    try:
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        provider = TracerProvider(resource=Resource({'service.name': 'aetherclaude-dashboard'}))
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=DASH_TRACES_URL, timeout=5)))
+        _dash_tracer = provider.get_tracer('aetherclaude.dashboard')
+    except Exception as e:
+        print(f'dashboard tracing off ({type(e).__name__}: {e})', file=sys.stderr)
+
+
+def _traced_request(fn, method):
+    def handler(self):
+        if _dash_tracer is None:
+            return fn(self)
+        from opentelemetry.trace import SpanKind, Status, StatusCode
+        route = _route_template(self.path)
+        self._otel_status = None
+        with _dash_tracer.start_as_current_span(
+                f'{method} {route}', kind=SpanKind.SERVER, record_exception=False, set_status_on_exception=False,
+                attributes={'http.request.method': method, 'http.route': route}) as span:
+            try:
+                return fn(self)
+            except (BrokenPipeError, ConnectionResetError):
+                span.set_attribute('client.disconnected', True)   # the client went away; not a server error
+                raise
+            except Exception as e:
+                span.set_status(Status(StatusCode.ERROR, type(e).__name__))
+                span.set_attribute('error.type', type(e).__name__)
+                raise
+            finally:
+                code = self._otel_status
+                if code:
+                    span.set_attribute('http.response.status_code', code)
+                    if code >= 500:
+                        span.set_status(Status(StatusCode.ERROR, str(code)))
+    handler.__name__ = fn.__name__
+    return handler
+
+
+_h_send_response = H.send_response
+
+
+def _send_response_recorded(self, code, message=None):
+    self._otel_status = code
+    return _h_send_response(self, code, message)
+
+
+H.send_response = _send_response_recorded
+for _m in ('GET', 'POST'):
+    if hasattr(H, f'do_{_m}'):
+        setattr(H, f'do_{_m}', _traced_request(getattr(H, f'do_{_m}'), _m))
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');a=p.parse_args()
     init_db()
@@ -13939,6 +14028,7 @@ def main():
     threading.Thread(target=db_trace_backfill_correlator,daemon=True).start()
     threading.Thread(target=track_active_trace,daemon=True).start()
     threading.Thread(target=warmup_claude_active_traces,daemon=True).start()
+    _init_dashboard_tracing()
     s=_DashboardServer((a.bind,a.port),H);print(f"Dashboard at http://{a.bind}:{a.port}")
     try:s.serve_forever()
     except KeyboardInterrupt:print("\nShutdown")
