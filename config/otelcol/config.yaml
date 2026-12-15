@@ -1,0 +1,81 @@
+# AetherClaude — Splunk Distribution of the OpenTelemetry Collector on the mini
+# (com.aetherclaude.otelcol, user _otelcol). Receives OTLP on loopback from the
+# local producers (Claude Code agent runs, DefenseClaw, the dashboard) plus host
+# metrics, and sends them to Splunk Observability Cloud. The ingest token and
+# realm come from the environment; bin/otelcol-run.sh loads them from a
+# root-owned file only _otelcol can read. This file holds no secrets.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+  host_metrics:
+    collection_interval: 60s
+    scrapers:
+      cpu: {}
+      memory: {}
+      load: {}
+      disk: {}
+      filesystem: {}
+      network: {}
+
+processors:
+  memory_limiter:
+    check_interval: 2s
+    limit_mib: 300
+    spike_limit_mib: 80
+  batch: {}
+  resource_detection:
+    detectors: [system]
+    system:
+      hostname_sources: [os]
+  resource/environment:
+    attributes:
+      - key: deployment.environment
+        value: aetherclaude
+        action: upsert
+  # Claude Code tags its telemetry with the signed-in account. Those
+  # identifiers stay on the box.
+  attributes/drop_identity:
+    actions:
+      - {key: user.email, action: delete}
+      - {key: user.account_uuid, action: delete}
+      - {key: user.id, action: delete}
+      - {key: organization.id, action: delete}
+  resource/drop_identity:
+    attributes:
+      - {key: user.email, action: delete}
+      - {key: user.account_uuid, action: delete}
+      - {key: user.id, action: delete}
+      - {key: organization.id, action: delete}
+
+exporters:
+  signalfx:
+    access_token: ${env:SPLUNK_ACCESS_TOKEN}
+    realm: ${env:SPLUNK_REALM}
+    sync_host_metadata: true
+  otlp_http/splunk:
+    traces_endpoint: https://ingest.${env:SPLUNK_REALM}.observability.splunkcloud.com/v2/trace/otlp
+    headers:
+      X-SF-Token: ${env:SPLUNK_ACCESS_TOKEN}
+
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp, host_metrics]
+      processors: [memory_limiter, resource_detection, resource/environment,
+                   attributes/drop_identity, resource/drop_identity, batch]
+      exporters: [signalfx]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource_detection, resource/environment,
+                   attributes/drop_identity, resource/drop_identity, batch]
+      exporters: [otlp_http/splunk]

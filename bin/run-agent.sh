@@ -782,11 +782,22 @@ run_claude() {
             [ -n "$_envk" ] && env_strip+=( -u "$_envk" )
         done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' /Users/aetherclaude/.env 2>/dev/null)
 
+        # Claude Code's own telemetry (metrics and traces, no prompt or tool
+        # content) goes to the local OpenTelemetry Collector on loopback
+        # (com.aetherclaude.otelcol), which drops account identifiers and sends
+        # it on to Splunk Observability Cloud. The run's trace ID and lock key
+        # ride along as resource attributes.
         env \
             ${env_strip[@]+"${env_strip[@]}"} \
             -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
             HOME="$HOME" PATH="$PATH" \
             HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
+            CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
+            OTEL_METRICS_EXPORTER=otlp OTEL_TRACES_EXPORTER=otlp OTEL_LOGS_EXPORTER=none \
+            OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+            OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta OTEL_METRIC_EXPORT_INTERVAL=60000 \
+            OTEL_SERVICE_NAME=aetherclaude-agent \
+            OTEL_RESOURCE_ATTRIBUTES="aetherclaude.trace_id=${AETHER_TRACE_ID:-none},aetherclaude.run=${LOCK_KEY:-none}" \
             claude -p "$prompt" \
                 --model claude-opus-5-5 \
                 --effort medium \

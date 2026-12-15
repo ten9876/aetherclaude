@@ -35,6 +35,7 @@ set -euo pipefail
 LOG_DIRS=(
     /Users/aetherclaude/logs
     /Users/Shared/aetherclaude/logs
+    /var/log/aetherclaude-otelcol
 )
 
 THRESHOLD_MB=50
