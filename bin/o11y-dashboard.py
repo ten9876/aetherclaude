@@ -114,13 +114,13 @@ ROWS = [
                 scale=[{'lte': 0, 'paletteIndex': GREEN}, {'gt': 0, 'paletteIndex': YELLOW}],
                 desc='Scanner findings on agent output in the last 24 hours.'), 3),
         (single('DefenseClaw gateway uptime',
-                "A = data('defenseclaw.process.uptime_seconds').max().scale(1/3600).publish(label='A')",
+                "A = (data('defenseclaw.process.uptime_seconds').max() / 3600).publish(label='A')",
                 [('A', 'Uptime')], suffix=' h',
                 desc='Hours since the gateway last started. A drop to zero is a restart; no data means it is down.'), 3),
     ]),
     (2, [
         (listing('Ring health',
-                 "A = data('aetherclaude.ring.health').max(by=['ring']).publish(label='A')",
+                 "A = data('aetherclaude.ring.health').min(by=['ring']).publish(label='A')",
                  [('A', 'Health')], sort_by='+ring', show=('ring',),
                  scale=[{'gte': 100, 'paletteIndex': GREEN}, {'gte': 60, 'lt': 100, 'paletteIndex': YELLOW},
                         {'lt': 60, 'paletteIndex': RED}],
@@ -237,26 +237,52 @@ class Api:
             raise SystemExit(f'{method} {path}: HTTP {e.code} {detail}')
         return json.loads(raw) if raw else None
 
-    def execute(self, program, start_ms, stop_ms):
-        """Run a SignalFlow program once; returns (n data messages, error text)."""
-        q = urllib.parse.urlencode({'start': start_ms, 'stop': stop_ms, 'immediate': 'true'})
+    def execute(self, program, start_ms, stop_ms, resolution_ms=60_000):
+        """Run a SignalFlow program once. Returns ({series label: [(time_ms, value)]},
+        error text); a series label is its stream label plus its dimensions."""
+        q = urllib.parse.urlencode({'start': start_ms, 'stop': stop_ms, 'resolution': resolution_ms,
+                                    'immediate': 'true'})
         req = urllib.request.Request(f'{self.stream}/v2/signalflow/execute?{q}', data=program.encode(),
                                      method='POST', headers={'X-SF-Token': self._token,
                                                              'Content-Type': 'text/plain'})
-        n, errors, event = 0, [], None
+        names, points, errors = {}, {}, []
+        event, buf = None, []
+
+        def dispatch():
+            if not buf:
+                return
+            try:
+                msg = json.loads('\n'.join(buf))
+            except ValueError:
+                return
+            if event == 'metadata':
+                props = msg.get('properties', {})
+                dims = {k: v for k, v in props.items() if not k.startswith('sf_') and k not in (
+                    'host.name', 'os.type', 'deployment.environment', 'service.name')}
+                label = props.get('sf_streamLabel', '?')
+                names[msg.get('tsId')] = label + (' ' + json.dumps(dims, sort_keys=True) if dims else '')
+            elif event == 'data':
+                for d in msg.get('data', []):
+                    if d.get('value') is not None:
+                        points.setdefault(d['tsId'], []).append((msg.get('logicalTimestampMs'), d['value']))
+            elif event in ('error', 'control-message') and (msg.get('errors') or event == 'error'):
+                errors.append(json.dumps(msg.get('errors') or msg)[:300])
+
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 for line in r:
-                    line = line.decode(errors='replace').rstrip('\n')
-                    if line.startswith('event:'):
+                    line = line.decode(errors='replace').rstrip('\r\n')
+                    if not line:
+                        dispatch()
+                        event, buf = None, []
+                    elif line.startswith('event:'):
                         event = line.split(':', 1)[1].strip()
-                        n += event == 'data'
-                    elif line.startswith('data:') and event in ('error', 'control-message'):
-                        if '"errors"' in line or '"ABORT' in line or event == 'error':
-                            errors.append(line[5:].strip()[:300])
+                    elif line.startswith('data:'):
+                        buf.append(line[5:])
+                dispatch()
         except urllib.error.HTTPError as e:
             errors.append(f'HTTP {e.code} {e.read().decode(errors="replace")[:300]}')
-        return n, '; '.join(errors)
+        return {names.get(ts, ts): pts for ts, pts in points.items()}, '; '.join(errors)
 
 
 def find_group(api):
@@ -311,14 +337,20 @@ def apply(api):
     print(f'https://app.{api.base.split(".")[1]}.observability.splunkcloud.com/#/dashboard/{dash["id"]}')
 
 
-def validate(api):
+def validate(api, hours=2):
+    """Run each chart's program over the last few hours and print the latest
+    value of every series it publishes."""
     now = int(time.time() * 1000)
     bad = 0
     for spec, *_ in layout():
-        n, err = api.execute(spec['programText'], now - H, now)
-        status = 'ERROR ' + err if err else (f'{n} data messages' if n else 'no data in the last hour')
-        bad += bool(err)
-        print(f'  {spec["name"]:45} {status}')
+        series_pts, err = api.execute(spec['programText'], now - hours * H, now)
+        if err:
+            bad += 1
+            print(f'  {spec["name"]}: ERROR {err}')
+            continue
+        print(f'  {spec["name"]}: {len(series_pts)} series' + ('' if series_pts else f' (no data in {hours} h)'))
+        for label, pts in sorted(series_pts.items())[:8]:
+            print(f'      {label}: latest {pts[-1][1]:g} ({len(pts)} points)')
     return bad
 
 

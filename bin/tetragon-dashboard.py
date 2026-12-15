@@ -825,10 +825,12 @@ def init_db():
     )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_trace_id ON eval_results(trace_id)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_ts ON eval_results(ts)')
-    # One Galileo session per issue/PR — so every Claude run for #N (triage,
-    # implement, review, …) lands in a single session and Galileo can score the
-    # whole lifecycle (agentic_session_success). ref -> Galileo session_id.
-    conn.execute('''CREATE TABLE IF NOT EXISTS galileo_sessions (
+    # One Agent Observability session per issue/PR — so every Claude run for #N
+    # (triage, implement, review, …) lands in a single session and the whole
+    # lifecycle is scored together. ref -> session_id. (galileo_sessions, if
+    # present, holds ids from the retired Galileo instance; they don't exist in
+    # Agent Observability, which would create unnamed sessions for them.)
+    conn.execute('''CREATE TABLE IF NOT EXISTS ao_sessions (
         ref TEXT PRIMARY KEY,
         session_id TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -873,17 +875,27 @@ def _ao_enabled():
     return bool(os.environ.get('SPLUNK_AO_O11Y_TOKEN'))
 
 
+def _ao_console_trace_id(logger, logged_trace):
+    """The id Agent Observability stores and the console shows for a trace:
+    its OpenTelemetry trace id written as a version-4 UUID. (LoggedTrace.id is
+    a different, client-side id.) None when the SDK doesn't expose it."""
+    try:
+        ids = logger._otel_ids.get(logged_trace.id)
+        return str(uuid.UUID(hex=f'{ids.span_context.trace_id:032x}', version=4))
+    except Exception:
+        return None
+
+
 def _ao_trace_url(stream_url, session_id, trace_id):
     """Console link for one forwarded run: the trace inside its session when
-    both ids are known, else the stream page."""
+    both ids are known, else the session page, else the stream page."""
     if not stream_url:
         return f'{GALILEO_CONSOLE}/'
-    if not trace_id:
-        return stream_url
-    if session_id and '/agent-streams/' in stream_url:
-        return (f"{stream_url.rstrip('/')}/sessions/{session_id}"
-                f"?traceId={trace_id}&tableLevel=traces&tabView=conversation")
-    return f'{stream_url}?traceId={trace_id}'
+    in_stream = '/agent-streams/' in stream_url
+    if session_id and in_stream:
+        page = f"{stream_url.rstrip('/')}/sessions/{session_id}"
+        return f'{page}?traceId={trace_id}&tableLevel=traces&tabView=conversation' if trace_id else page
+    return f'{stream_url}?traceId={trace_id}' if trace_id else stream_url
 
 def _parse_claude_trace(path, max_chars=4000, max_spans=60):
     """Parse a Claude Code session transcript into an ordered agent trace.
@@ -1211,7 +1223,7 @@ def galileo_forward(entry):
         if str(ref).strip():
             try:
                 sc = sqlite3.connect(EVENTS_DB, timeout=10)
-                srow = sc.execute('SELECT session_id FROM galileo_sessions WHERE ref=?',
+                srow = sc.execute('SELECT session_id FROM ao_sessions WHERE ref=?',
                                   (str(ref),)).fetchone()
                 if srow and srow[0]:
                     logger.set_session(srow[0])
@@ -1219,7 +1231,7 @@ def galileo_forward(entry):
                 else:
                     sid = logger.start_session(name=f'issue-{ref}', external_id=str(ref),
                                                metadata={'issue': str(ref)})
-                    sc.execute('INSERT OR REPLACE INTO galileo_sessions (ref, session_id) VALUES (?,?)',
+                    sc.execute('INSERT OR REPLACE INTO ao_sessions (ref, session_id) VALUES (?,?)',
                                (str(ref), sid))
                     sc.commit()
                     session_id = sid
@@ -1227,6 +1239,7 @@ def galileo_forward(entry):
             except Exception as _se:
                 print(f'galileo session: {_se}', file=sys.stderr)
         logged_trace = logger.start_trace(input=(t['input'] or name), name=name, tags=tags, metadata=meta)
+        console_trace_id = _ao_console_trace_id(logger, logged_trace)
         step = 0
         for s in t['spans']:
             step += 1
@@ -1244,12 +1257,10 @@ def galileo_forward(entry):
                                 model='claude-opus', num_input_tokens=0, num_output_tokens=0)
         logger.conclude(output=(t['output'] or f'[{status}]'))
         logger.flush()
-        # Deep-link straight to THIS trace. start_trace() returns a LoggedTrace
-        # whose client-generated .id is the trace UUID Agent Observability
-        # stores; the console opens it inside its session with
-        # .../sessions/<session>?traceId=<id>&tableLevel=traces (falls back to
-        # the stream page if the ids or the base are unavailable).
-        return _ao_trace_url(_galileo_console_url(), session_id, getattr(logged_trace, 'id', None))
+        # Deep-link straight to THIS trace inside its session
+        # (.../sessions/<session>?traceId=<id>&tableLevel=traces); falls back to
+        # the session or stream page when an id is unavailable.
+        return _ao_trace_url(_galileo_console_url(), session_id, console_trace_id)
     except Exception as e:
         print(f'galileo_forward: log failed ({e})', file=sys.stderr)
         return None
@@ -1915,6 +1926,7 @@ def _parse_cache_stats(log):
     return out
 
 import urllib.request as _urlreq
+import uuid
 
 class _NoRedirect(_urlreq.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
@@ -3188,6 +3200,11 @@ def otel_metrics_snapshot(now_ns=None):
         posture = dict(ring_stats.get('posture') or {})
         counters = {k: ring_stats.get(k) for k in _OTEL_RING_COUNTERS}
         agent_running = bool(ring_stats.get('agent_running'))
+    if not posture:
+        # The first scan_rings pass hasn't finished: the ring counters are
+        # still their start-up zeros, and a zero followed by the real
+        # cumulative count would read as a burst of activity.
+        return []
     out = []
     if isinstance(posture.get('score'), (int, float)):
         out.append(_otel_gauge('aetherclaude.posture.score', posture['score'], now_ns))

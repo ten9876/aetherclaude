@@ -56,6 +56,10 @@ def main():
     c.commit(); c.close()
 
     with td.lock:
+        td.ring_stats.pop('posture', None)
+    check('nothing exported before the first ring scan', td.otel_metrics_snapshot(now_ns=1) == [])
+
+    with td.lock:
         td.ring_stats['posture'] = {'score': 87, 'rings': {'r1': {'status': 'green'}, 'r2': {'status': 'yellow'},
                                                            'r3': {'status': 'red'}}}
         td.ring_stats['r1_packets_blocked'] = 399
@@ -83,7 +87,25 @@ def main():
           'https://c/#/agent-obs/project/P/agent-streams/S/sessions/SESS?traceId=T&tableLevel=traces&tabView=conversation',
           td._ao_trace_url(stream, 'SESS', 'T'))
     check('AO link: no session -> stream page with the trace', td._ao_trace_url(stream, None, 'T') == stream + '?traceId=T')
-    check('AO link: no trace id -> stream page', td._ao_trace_url(stream, 'SESS', None) == stream)
+    check('AO link: no trace id -> session page', td._ao_trace_url(stream, 'SESS', None) == stream + '/sessions/SESS')
+    check('AO link: nothing known -> stream page', td._ao_trace_url(stream, None, None) == stream)
+
+    class _Ctx:
+        trace_id = 0xe68dc5b18a263388f9160c16f76c26b3
+
+    class _Ids:
+        span_context = _Ctx()
+
+    class _Logger:
+        _otel_ids = {'client-id': _Ids()}
+
+    class _Trace:
+        id = 'client-id'
+
+    check('AO console trace id = OTel trace id as a v4 UUID',
+          td._ao_console_trace_id(_Logger(), _Trace()) == 'e68dc5b1-8a26-4388-b916-0c16f76c26b3',
+          str(td._ao_console_trace_id(_Logger(), _Trace())))
+    check('AO console trace id: None when the SDK hides it', td._ao_console_trace_id(object(), _Trace()) is None)
 
     od = importlib.util.spec_from_file_location('o11y_dashboard', os.path.join(HERE, '..', 'bin', 'o11y-dashboard.py'))
     o11y = importlib.util.module_from_spec(od)
