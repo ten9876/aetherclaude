@@ -251,6 +251,19 @@ DETECTORS = [
              "detect(when(H < 1, lasting='10m'), off=when(H >= 1, lasting='10m')).publish('Ring red')",
              'Ring red', 'Major',
              'A ring has been red for 10 minutes (one alert per ring). The ring dimension names it.'),
+    detector('AetherClaude: DefenseClaw blocked an agent action',
+             "A = data('defenseclaw.connector.hook.outcome', "
+             "filter=not filter('defenseclaw.metric.action', 'allow') "
+             "or filter('defenseclaw.metric.would_block', 'true')).sum().publish(label='A', enable=False)\n"
+             "detect(when(A > 0), off=when(A < 1, lasting='15m')).publish('DefenseClaw blocked an agent action')",
+             'DefenseClaw blocked an agent action', 'Major',
+             'A DefenseClaw hook blocked (or, in observe mode, would have blocked) something the agent tried to do.'),
+    detector('AetherClaude: DefenseClaw hook latency high',
+             "A = data('defenseclaw.connector.hook.latency_max').max().publish(label='A', enable=False)\n"
+             "detect(when(A > 1000, lasting='10m'), off=when(A < 500, lasting='10m')).publish('DefenseClaw hook latency high')",
+             'DefenseClaw hook latency high', 'Minor',
+             'DefenseClaw hook checks have taken over 1 s for 10 minutes; every agent tool call waits on them '
+             '(normally about 25-50 ms on average, 240 ms at worst).'),
     detector('AetherClaude: DefenseClaw gateway silent',
              _NOT_REPORTING
              + "not_reporting.detector(stream=data('defenseclaw.process.uptime_seconds').max(), "

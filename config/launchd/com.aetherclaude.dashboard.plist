@@ -36,6 +36,11 @@
         <string>http://127.0.0.1:8888</string>
         <key>NO_PROXY</key>
         <string>127.0.0.1,localhost,::1</string>
+        <!-- Service name for the agent runs the dashboard forwards to Agent
+             Observability (its SDK reads it; they also show in Splunk APM).
+             Not passed on to run-agent.sh. -->
+        <key>OTEL_SERVICE_NAME</key>
+        <string>aetherclaude-agent-runs</string>
     </dict>
     <key>KeepAlive</key>
     <true/>

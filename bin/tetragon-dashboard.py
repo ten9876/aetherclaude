@@ -13866,8 +13866,11 @@ a{{color:#0a6aba}}
             if not adopted_running:
                 try:
                     import subprocess
+                    # OTEL_* in the dashboard's environment configures its own
+                    # telemetry, not the agent's: run-agent.sh sets its own.
                     subprocess.Popen(
                         ['/Users/aetherclaude/bin/run-agent.sh', lock_key],
+                        env={k: v for k, v in os.environ.items() if not k.startswith('OTEL_')},
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
