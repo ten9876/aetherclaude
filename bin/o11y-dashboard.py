@@ -217,6 +217,33 @@ ROWS = [
                 f"A = (data('claude_code.active_time.total', filter={_CC}).sum().sum(over='1h') / 60).publish(label='A')",
                 [('A', 'Minutes')], plot='ColumnChart', time_range=WEEK), 6),
     ]),
+    # Splunk APM: service.request is the histogram APM computes from the server
+    # spans of the orchestrator (one per agent run), the GitHub MCP server (one
+    # per tool call) and the dashboard (one per HTTP request). Durations are ns.
+    (2, [
+        (series('APM requests per hour, by service',
+                "A = histogram('service.request').count(by=['sf_service']).sum(over='1h').publish(label='A')",
+                [('A', 'Requests')], plot='ColumnChart', stacked=True, legend_dim='sf_service', time_range=WEEK,
+                desc='Agent runs (aetherclaude-orchestrator), GitHub MCP tool calls (aetherclaude-github-mcp) '
+                     'and dashboard requests (aetherclaude-dashboard).'), 6),
+        (series('APM error rate, by service (%)',
+                "E = histogram('service.request', filter=filter('sf_error', 'true')).count(by=['sf_service']).sum(over='1h')\n"
+                "T = histogram('service.request').count(by=['sf_service']).sum(over='1h')\n"
+                "A = (E / T * 100).publish(label='A')",
+                [('A', 'Error %')], legend_dim='sf_service', time_range=WEEK,
+                desc='Share of requests that ended in an error, over the last hour. No line means no errors.'), 6),
+    ]),
+    (2, [
+        (series('APM p90 latency, by service (s)',
+                "A = (histogram('service.request').percentile(pct=90, by=['sf_service']) / 1e9).publish(label='A')",
+                [('A', 'p90 seconds')], legend_dim='sf_service', time_range=WEEK), 6),
+        (series('Agent run duration (min)',
+                "R = histogram('service.request', filter=filter('sf_service', 'aetherclaude-orchestrator'))\n"
+                "A = (R.percentile(pct=50) / 6e10).publish(label='A')\n"
+                "B = (R.percentile(pct=90) / 6e10).publish(label='B')",
+                [('A', 'Median'), ('B', 'p90')], time_range=WEEK,
+                desc='Wall-clock time of an orchestrator run, from its root span.'), 6),
+    ]),
     (2, [
         (series('Agent host: CPU, memory, disk',
                 "A = data('cpu.utilization').mean().publish(label='A')\n"
@@ -369,8 +396,10 @@ class Api:
                 return
             if event == 'metadata':
                 props = msg.get('properties', {})
-                dims = {k: v for k, v in props.items() if not k.startswith('sf_') and k not in (
-                    'host.name', 'os.type', 'deployment.environment', 'service.name')}
+                dims = {k: v for k, v in props.items()
+                        if (not k.startswith('sf_') or k in ('sf_service', 'sf_error')) and k not in (
+                            'host.name', 'os.type', 'deployment.environment', 'service.name', 'computationId',
+                            'service.namespace', 'sf_application', 'sf_environment')}
                 label = props.get('sf_streamLabel', '?')
                 names[msg.get('tsId')] = label + (' ' + json.dumps(dims, sort_keys=True) if dims else '')
             elif event == 'data':
