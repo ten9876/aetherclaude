@@ -1372,6 +1372,10 @@ def _operating_notes_loop():
 # to AO_TRACE_CONTENT_BUDGET characters: the prompt once (agent span and first
 # model turn), then tool arguments and results shortened evenly.
 AO_TRACE_CONTENT_BUDGET = 96_000
+# Spans carry their real durations but not their start times: a run sent with
+# the transcript's start times arrived with every span empty, and the same run
+# without them (durations kept) arrived whole (2026-12-15).
+AO_SEND_DURATIONS = True
 AO_TOOL_FIELD_MAX = 1500
 AO_TOOL_FIELD_MIN = 200
 AO_LATER_TURN_INPUT = '(continues after the tool results above)'
@@ -1439,6 +1443,14 @@ def galileo_forward(entry, progress=None):
                 'total_input_tokens': str(t['in_tokens']), 'total_output_tokens': str(t['out_tokens']),
                 'context_tokens': str(t.get('context_tokens', 0))}
         run_start, run_ns = t.get('start'), t.get('duration_ns')
+        # Spans sent with the transcript's start times reach Agent Observability
+        # without their text, so they go out at the forward time; the run's
+        # real start and length ride in the metadata.
+        if run_start is not None:
+            meta['run_started_at'] = run_start.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        if run_ns is not None:
+            meta['run_seconds'] = str(round(run_ns / 1e9))
+        dur = (lambda ns: ns) if AO_SEND_DURATIONS else (lambda ns: None)
         ok = str(status).lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
         logger = SplunkAOLogger(project=GALILEO_PROJECT, agent_stream=GALILEO_LOG_STREAM)
         # Group every run for this issue/PR into one Galileo session (created on
@@ -1464,14 +1476,14 @@ def galileo_forward(entry, progress=None):
             except Exception as _se:
                 print(f'galileo session: {_se}', file=sys.stderr)
         logged_trace = logger.start_trace(input=(t['input'] or name), name=name, tags=tags, metadata=meta,
-                                          created_at=run_start, duration_ns=run_ns)
+                                          duration_ns=dur(run_ns))
         console_trace_id = _ao_console_trace_id(logger, logged_trace)
         if progress:
             progress('spans')   # from here on, spans can leave in export batches
         # The SDK exports spans, not the trace record itself, so the run's name,
         # tags and metadata ride on one root agent span that holds every turn.
         logger.add_agent_span(input=(t['input'] or name), name=name, metadata=meta, tags=tags,
-                              created_at=run_start, duration_ns=run_ns, status_code=200 if ok else 500)
+                              duration_ns=dur(run_ns), status_code=200 if ok else 500)
         step = turn = 0
         for s in t['spans']:
             step += 1
@@ -1480,19 +1492,19 @@ def galileo_forward(entry, progress=None):
                 logger.add_llm_span(input=(s['input'] or name), output=(s['output'] or '(no text)'),
                                     model=s['model'], num_input_tokens=s['in_tok'], num_output_tokens=s['out_tok'],
                                     total_tokens=(s['in_tok'] + s['out_tok']), name=f'turn-{turn}', step_number=step,
-                                    created_at=s.get('created_at'), duration_ns=s.get('duration_ns'))
+                                    duration_ns=dur(s.get('duration_ns')))
             else:
                 logger.add_tool_span(input=(s['input'] or '{}'), output=(s['output'] or ''),
                                      name=s['name'], tool_call_id=s.get('id'), step_number=step,
-                                     created_at=s.get('created_at'), duration_ns=s.get('duration_ns'))
+                                     duration_ns=dur(s.get('duration_ns')))
         if not t['spans']:
             # No transcript captured (e.g. run failed before writing JSONL) —
             # still log a one-span trace so the run is visible.
             logger.add_llm_span(input=(t['input'] or name), output=f'[{status}] no transcript captured',
                                 model='claude-opus', num_input_tokens=0, num_output_tokens=0)
         final = t['output'] or f'[{status}]'
-        logger.conclude(output=final, duration_ns=run_ns, status_code=200 if ok else 500)   # agent span
-        logger.conclude(output=final, duration_ns=run_ns)                                    # trace
+        logger.conclude(output=final, duration_ns=dur(run_ns), status_code=200 if ok else 500)   # agent span
+        logger.conclude(output=final, duration_ns=dur(run_ns))                                    # trace
         logger.flush()
         # Deep-link straight to THIS trace inside its session
         # (.../sessions/<session>?traceId=<id>&tableLevel=traces); falls back to

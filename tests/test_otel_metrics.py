@@ -12,6 +12,7 @@ cleanly and charts only metrics the dashboard exports. Ring 2 leaves Claude
 Code's own analytics intake out of its denial count and alerts.
 """
 import importlib.util
+import json
 import os
 import sqlite3
 import sys
@@ -242,6 +243,47 @@ def main():
     small = {'input': 'p', 'output': 'f', 'spans': [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'x' * 900}]}
     td._ao_fit_content(small)
     check('short tool text is left whole', small['spans'][0]['output'] == 'x' * 900)
+
+    # galileo_forward: no start times reach the SDK, the real ones ride in metadata.
+    import types
+    rec = []
+    class FakeLogger:
+        def __init__(self, **kw): pass
+        def __getattr__(self, name):
+            def call(*a, **kw):
+                rec.append((name, kw))
+                return types.SimpleNamespace(id='x')
+            return call
+    fake = types.ModuleType('splunk_ao'); fake.SplunkAOLogger = FakeLogger
+    saved_mod, saved_enabled = sys.modules.get('splunk_ao'), td._ao_enabled
+    d2 = tempfile.mkdtemp(); tp = os.path.join(d2, 't.jsonl')
+    with open(tp, 'w') as f:
+        f.write(json.dumps({'type': 'user', 'timestamp': '2026-12-15T10:00:00Z', 'message': {'role': 'user', 'content': 'do it'}}) + '\n')
+        f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-12-15T10:00:05Z', 'message': {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': 'ok'}, {'type': 'tool_use', 'id': 'toolu_1', 'name': 'Bash', 'input': {'command': 'ls'}}]}}) + '\n')
+        f.write(json.dumps({'type': 'user', 'timestamp': '2026-12-15T10:00:07Z', 'message': {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'x' * 3000}]}}) + '\n')
+        f.write(json.dumps({'type': 'assistant', 'timestamp': '2026-12-15T10:01:40Z', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'done'}]}}) + '\n')
+    try:
+        sys.modules['splunk_ao'] = fake; td._ao_enabled = lambda: True
+        for durations in (True, False):
+            rec.clear(); td.AO_SEND_DURATIONS = durations
+            td.galileo_forward({'flow': 'implement', 'ref': '', 'status': 'ok', 'jsonl_path': tp})
+            sent = [kw for name, kw in rec if name.startswith(('start_trace', 'add_'))]
+            agent = next(kw for name, kw in rec if name == 'add_agent_span')
+            tool = next(kw for name, kw in rec if name == 'add_tool_span')
+            check(f'forward (durations={durations}): no start time reaches the SDK', sent and all(kw.get('created_at') is None for kw in sent))
+            check(f'forward (durations={durations}): real start and length in metadata',
+                  agent['metadata'].get('run_started_at') == '2026-12-15T10:00:00Z' and agent['metadata'].get('run_seconds') == '100')
+            check(f'forward (durations={durations}): durations follow the switch',
+                  (agent.get('duration_ns') == 100 * 10**9) if durations else agent.get('duration_ns') is None)
+            check(f'forward (durations={durations}): tool text arrives fitted', len(tool['output']) <= td.AO_TOOL_FIELD_MAX and tool['tool_call_id'] == 'toolu_1')
+    finally:
+        td._ao_enabled = saved_enabled; td.AO_SEND_DURATIONS = True
+        if saved_mod is None:
+            sys.modules.pop('splunk_ao', None)
+        else:
+            sys.modules['splunk_ao'] = saved_mod
 
     # Forwarding runs in a child process with a timeout; a hang before any span
     # left is retried once, a hang while sending is not (it would duplicate).
