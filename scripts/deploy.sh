@@ -161,6 +161,24 @@ if [ "$(cat "$CG_STAMP" 2>/dev/null || true)" != "$cg_sum" ]; then
     fi
 fi
 
+echo "==> OpenTelemetry Collector config"
+# The collector reads config/otelcol/config.yaml only at start: restart it when
+# the file changes. Skipped where the collector isn't installed (its binary and
+# account are a one-time manual install).
+OC_CFG="$REPO_DIR/config/otelcol/config.yaml"
+OC_STAMP=/Users/Shared/aetherclaude/cache/otelcol-config.sha256
+if [ -x /usr/local/lib/aetherclaude-otel/otelcol ] && [ -f "$OC_CFG" ]; then
+    oc_sum=$(shasum -a 256 "$OC_CFG" | cut -d' ' -f1)
+    if [ "$(cat "$OC_STAMP" 2>/dev/null || true)" != "$oc_sum" ]; then
+        if sudo launchctl kickstart -k system/com.aetherclaude.otelcol 2>/dev/null; then
+            echo "$oc_sum" | sudo -u jeremy tee "$OC_STAMP" >/dev/null
+            echo "   restarted the collector for the new config"
+        else
+            echo "   WARNING: collector restart failed (it keeps the previous config)"
+        fi
+    fi
+fi
+
 echo "==> Asserting power-failure auto-recovery settings"
 # Server power posture, asserted every deploy (idempotent) so an OS update
 # or manual System Settings change can't silently strip it:

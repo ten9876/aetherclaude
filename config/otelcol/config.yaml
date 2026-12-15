@@ -12,6 +12,13 @@ receivers:
         endpoint: 127.0.0.1:4317
       http:
         endpoint: 127.0.0.1:4318
+  # Is the dashboard answering HTTP? (httpcheck.status / httpcheck.error;
+  # the Splunk detector "dashboard not answering" watches it.)
+  httpcheck/dashboard:
+    collection_interval: 30s
+    targets:
+      - endpoint: http://127.0.0.1:8080/
+        method: GET
   host_metrics:
     collection_interval: 60s
     scrapers:
@@ -70,7 +77,7 @@ service:
       level: none
   pipelines:
     metrics:
-      receivers: [otlp, host_metrics]
+      receivers: [otlp, host_metrics, httpcheck/dashboard]
       processors: [memory_limiter, resource_detection, resource/environment,
                    attributes/drop_identity, resource/drop_identity, batch]
       exporters: [signalfx]
