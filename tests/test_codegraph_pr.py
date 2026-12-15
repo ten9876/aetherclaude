@@ -286,6 +286,21 @@ def main():
     check('a /workspace/repo submission maps to a repo path',
           res['candidates'] == ['src/a.cpp'] and res['verdict'] == 'vulnerable', str(res.get('candidates')))
 
+    print('Detector: card-mode shell habits')
+    norm = det.normalize_card_command
+    for raw, want in (('grep -RIn "free(" src || true', 'grep -RIn "free(" src'),
+                      ('grep -rn foo . 2>/dev/null || :', 'grep -rn foo .'),
+                      ('cd . && grep -rn foo src ; true', 'grep -rn foo src'),
+                      ('cd /workspace/repo && ls src', 'ls src'),
+                      ('grep -RIn "free(" src --exclude-dir=tests || true,', 'grep -RIn "free(" src --exclude-dir=tests'),
+                      ('grep -rn foo src 2>&1 | head -5', 'grep -rn foo src | head -5'),
+                      ('grep -rn foo src || rm -rf src', 'grep -rn foo src || rm -rf src')):
+        check(f'normalized: {raw!r}', norm(raw) == want, repr(norm(raw)))
+    rc, out = det.run_command_ex(norm(det.map_card_paths('grep -rn memcpy /workspace/repo/src || true')), repo)
+    check('a normalized `|| true` grep runs', rc == 0 and 'memcpy' in out, f'{rc} {out[:80]}')
+    rc, out = det.run_command_ex(norm('grep -rn foo src || rm -rf src'), repo)
+    check('any other `||` is still refused', rc == 126 and 'REJECTED' in out, out[:80])
+
     print('Detector: scoped snapshot')
     with open(os.path.join(repo, 'src', 'b.cpp'), 'w') as f:
         f.write('int b;\n')

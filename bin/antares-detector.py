@@ -259,6 +259,27 @@ def card_cwe_description(cwe):
 _MOUNT_RE = re.compile(re.escape(CARD_MOUNT) + r'(?=/|\s|$|["\'=:,])')
 
 
+# Shell habits the card's model brings from its training sandbox that only
+# change exit codes or stderr, or step into the repository root this harness
+# already runs in. Dropping them leaves the command's reads unchanged; what
+# remains is validated as before.
+_CARD_PREFIX_RE = re.compile(r'^\s*cd\s+(?:\.|' + re.escape(CARD_MOUNT) + r')/?\s*&&\s*')
+_CARD_SUFFIX_RE = re.compile(r'\s*(?:\|\|\s*(?:true|:)|;\s*true)\s*[,;]?\s*$')
+_CARD_STDERR_RE = re.compile(r'\s+2>\s*(?:/dev/null|&1)(?=\s|$)')
+
+
+def normalize_card_command(cmd):
+    """Drop a leading `cd <root> &&`, stderr redirects and a trailing
+    `|| true` / `|| :` / `; true` from a card-mode command."""
+    prev = None
+    while prev != cmd:
+        prev = cmd
+        cmd = _CARD_PREFIX_RE.sub('', cmd)
+        cmd = _CARD_STDERR_RE.sub('', cmd)
+        cmd = _CARD_SUFFIX_RE.sub('', cmd)
+    return cmd.strip()
+
+
 def map_card_paths(cmd):
     """The card's mount path to the snapshot root: commands run from the
     root, so /workspace/repo/x becomes ./x and /workspace/repo becomes '.'.
@@ -1111,7 +1132,7 @@ def localize(repo, cwe, context, max_commands, overlay=None, cwe_source='named',
             messages.append(_tool(body))
             continue
         dup_run = 0
-        run_cmd = map_card_paths(cmd) if prompt == 'card' else cmd
+        run_cmd = normalize_card_command(map_card_paths(cmd)) if prompt == 'card' else cmd
         rc, out = run_command_ex(run_cmd, repo, max_chars)
         if prompt == 'card':
             out = out.replace(snap_root, CARD_MOUNT)
