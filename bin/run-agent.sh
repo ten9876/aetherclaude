@@ -67,8 +67,21 @@ echo $$ > "$LOCKFILE"
 # off this lockfile, leaving their traces empty of orchestrator activity).
 ACTIVE_TRACE_FILE="/Users/aetherclaude/state/active-trace-id.${LOCK_KEY}"
 echo "$AETHER_TRACE_ID" > "$ACTIVE_TRACE_FILE"
+
+# OpenTelemetry: this run is one trace in Splunk APM (root span per run, a span
+# per skill and step; claude -p and its DefenseClaw hooks nest underneath via
+# TRACEPARENT). Without the helper, the wrappers degrade to plain calls.
+if ! source /Users/aetherclaude/bin/otel-spans.sh 2>/dev/null; then
+    otel_step() { shift; "$@"; }
+    otel_run_begin() { :; }
+    otel_run_end() { :; }
+    otel_traceparent() { :; }
+fi
+otel_run_begin
+
 trap '
     rc=$?
+    otel_run_end "$rc" 2>/dev/null || true
     # Forensic log if the script exits non-zero — set -e can kill us at
     # any bare command-substitution assignment if the substituted command
     # fails. Without this trap we get a SILENT death (lockfile cleaned
@@ -792,12 +805,18 @@ run_claude() {
         # OTEL_*_EXPORTER=none into ~/.claude/settings.json, and settings env
         # beats the process environment. --settings outranks user settings, so
         # the switches that turn the export on go there; the content switches
-        # (OTEL_LOG_*) stay off as DefenseClaw set them. claude -p doesn't flush
+        # (OTEL_LOG_*) stay off as DefenseClaw set them. TRACEPARENT parents the
+        # session's spans under the current orchestrator span. claude -p doesn't flush
         # metrics on exit, so a call sends only what it recorded up to its last
         # periodic export: the short interval keeps that loss to a few seconds.
+        local -a tp_env=()
+        local _tp=""
+        declare -F otel_traceparent >/dev/null && _tp="$(otel_traceparent)"
+        [ -n "$_tp" ] && tp_env=(TRACEPARENT="$_tp")
         local telemetry_settings='{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"1","CLAUDE_CODE_ENHANCED_TELEMETRY_BETA":"1","OTEL_METRICS_EXPORTER":"otlp","OTEL_TRACES_EXPORTER":"otlp","OTEL_LOGS_EXPORTER":"none"}}'
         env \
             ${env_strip[@]+"${env_strip[@]}"} \
+            ${tp_env[@]+"${tp_env[@]}"} \
             -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
             HOME="$HOME" PATH="$PATH" \
             HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
@@ -1463,7 +1482,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     local codeguard_block="" cg_count=0 cg_map=""
     if [ "$have_pr_worktree" = 1 ] && [ -x /Users/aetherclaude/bin/codeguard-scan.sh ]; then
         local codeguard_json
-        codeguard_json=$(/Users/aetherclaude/bin/codeguard-scan.sh "$pr_worktree" pr "$pr_number" 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"codeguard-scan.sh failed"}]}')
+        codeguard_json=$(otel_step "codeguard scan" /Users/aetherclaude/bin/codeguard-scan.sh "$pr_worktree" pr "$pr_number" 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"codeguard-scan.sh failed"}]}')
         cg_count=$(printf '%s' "$codeguard_json" | jq '.findings | length' 2>/dev/null || echo 0)
         # A scan only counts as clean when every file was actually scanned.
         local cg_errs cg_err_msg
@@ -1516,7 +1535,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     pr_tmp=$(mktemp -d -t pr-review.XXXXXX)
     if [ "$have_pr_worktree" = 1 ]; then
         pr_diff_to_file "$pr_worktree" "$pr_tmp/diff"
-        risk_json=$(pr_blast_radius "$pr_tmp/diff" "$pr_number" "$pr_tmp/blast.md")
+        risk_json=$(otel_step "blast radius" pr_blast_radius "$pr_tmp/diff" "$pr_number" "$pr_tmp/blast.md")
         blast_block=$(cat "$pr_tmp/blast.md" 2>/dev/null)
         if [ "$(printf '%s' "$risk_json" | jq -r '.above // false' 2>/dev/null)" = "true" ]; then
             risk_cwe=$(printf '%s' "$risk_json" | jq -r '.inferred_cwe // ""' 2>/dev/null)
@@ -1529,7 +1548,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     fi
 
     local security_audit
-    security_audit=$(security_audit_block "$pr_head_path" "${codeguard_json:-}" "$pr_number" "PR" "$audit_forced_by" "$blast_reason")
+    security_audit=$(otel_step "security triage" security_audit_block "$pr_head_path" "${codeguard_json:-}" "$pr_number" "PR" "$audit_forced_by" "$blast_reason")
 
     local prompt
     prompt=$(render_skill_full "review-pr" "PR_NUMBER" "$pr_number" "PR_TITLE" "$pr_title" "PR_AUTHOR" "$pr_author" "PR_FILES" "$pr_files" "PR_DIFF" "$sanitized_diff" "COPILOT_COMMENTS" "$copilot_comments" "PR_COMMITS" "$commit_signatures" "CODEGUARD_FINDINGS" "$codeguard_block" "PR_HEAD_PATH" "$pr_head_path" "SECURITY_AUDIT" "$security_audit" "BLAST_RADIUS" "$blast_block")
@@ -1567,7 +1586,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     # changed functions imply goes first when the blast radius is in the top
     # quartile. Then the Validator against the same checkout.
     if [ "$have_pr_worktree" = 1 ]; then
-        run_antares_pr "$pr_number" "$pr_worktree" "$pr_tmp/diff" pr "$risk_cwe" || true
+        otel_step "antares" run_antares_pr "$pr_number" "$pr_worktree" "$pr_tmp/diff" pr "$risk_cwe" || true
         run_validator "$pr_number" "$pr_worktree" "$token" || true
         git -C "$WORKSPACE" worktree remove "$pr_worktree" --force 2>/dev/null || true
     fi
@@ -1645,7 +1664,7 @@ skill_review_prs() {
         fi
 
         claim_acquire "review" "$pr_number" || { log "PR #${pr_number} review claimed by another run, skipping"; continue; }
-        review_single_pr "$pr_number" "$pr_title" "$pr_author" "$token" || continue
+        otel_step "review pr" review_single_pr "$pr_number" "$pr_title" "$pr_author" "$token" || continue
         count=$((count + 1))
     done
 }
@@ -1751,7 +1770,7 @@ print('yes' if row else '')
                 local ci_tmp
                 ci_tmp=$(mktemp -d -t pr-ci.XXXXXX)
                 pr_diff_to_file "$ci_worktree" "$ci_tmp/diff"
-                run_antares_pr "$pr_number" "$ci_worktree" "$ci_tmp/diff" ci || true
+                otel_step "antares" run_antares_pr "$pr_number" "$ci_worktree" "$ci_tmp/diff" ci || true
                 rm -rf "$ci_tmp"
                 git -C "$WORKSPACE" worktree remove "$ci_worktree" --force 2>/dev/null || true
             else
@@ -2714,7 +2733,7 @@ work that is already merged."
             local audit_block issue_audit_forced_by
             # A maintainer's @mention request on the issue forces the pass.
             issue_audit_forced_by=$(get_state "issue_${number}_audit_forced_by")
-            audit_block=$(security_audit_block "$WORKTREE" "" "$number" "issue" "$issue_audit_forced_by")
+            audit_block=$(otel_step "security triage" security_audit_block "$WORKTREE" "" "$number" "issue" "$issue_audit_forced_by")
             [ -n "$issue_audit_forced_by" ] && set_state "issue_${number}_audit_forced_by" ""
             if printf '%s' "$audit_block" | grep -q 'Security audit: REQUIRED'; then
                 local pre_audit_sha audit_prompt audit_log="$LOGDIR/audit-fix-${number}-$(date +%Y%m%d-%H%M%S).log"
@@ -3201,7 +3220,7 @@ if [ -f "$MENTION_FILE" ]; then
             mention_author=$(echo "$mention_data" | jq -r '.user.login // "unknown"')
             # Explicit request — review the named PR directly, bypassing the
             # scan's already-reviewed/CI gates so re-review-on-demand works.
-            review_single_pr "$MENTION_NUMBER" "$mention_title" "$mention_author" "$APP_TOKEN" "$audit_forced_by" \
+            otel_step "review pr" review_single_pr "$MENTION_NUMBER" "$mention_title" "$mention_author" "$APP_TOKEN" "$audit_forced_by" \
                 || log "ERROR: PR review (via @mention) failed for #${MENTION_NUMBER}"
             log "--- PR Review (via @mention) complete for #${MENTION_NUMBER} ---"
         else
@@ -3363,17 +3382,17 @@ case "$TRIGGER_EVENT" in
 esac
 
 # Quick skills (no Claude Code, template-based)
-[ "$run_first_timers" = "1" ] && skill_welcome_first_timers "$APP_TOKEN"
-[ "$run_bug_reports" = "1" ] && skill_check_bug_reports "$APP_TOKEN"
+[ "$run_first_timers" = "1" ] && otel_step "skill welcome_first_timers" skill_welcome_first_timers "$APP_TOKEN"
+[ "$run_bug_reports" = "1" ] && otel_step "skill check_bug_reports" skill_check_bug_reports "$APP_TOKEN"
 
 # Claude Code skills — duplicate detection runs FIRST: a fresh issue
 # flagged as a possible duplicate is parked in 'waiting' (see
 # skill_detect_duplicates) before triage or PR review spend tokens on
 # it. continue-triage resumes the issue when the reporter answers.
-[ "$run_detect_duplicates" = "1" ] && skill_detect_duplicates "$APP_TOKEN"
-[ "$run_process_issues" = "1" ]    && skill_process_issues    "$APP_TOKEN"
-[ "$run_explain_ci" = "1" ]        && skill_explain_ci_failures "$APP_TOKEN"
-[ "$run_review_prs" = "1" ]        && skill_review_prs        "$APP_TOKEN"
+[ "$run_detect_duplicates" = "1" ] && otel_step "skill detect_duplicates" skill_detect_duplicates "$APP_TOKEN"
+[ "$run_process_issues" = "1" ]    && otel_step "skill process_issues" skill_process_issues    "$APP_TOKEN"
+[ "$run_explain_ci" = "1" ]        && otel_step "skill explain_ci_failures" skill_explain_ci_failures "$APP_TOKEN"
+[ "$run_review_prs" = "1" ]        && otel_step "skill review_prs" skill_review_prs        "$APP_TOKEN"
 # skill_respond_discussions is permanently disabled — the function definition
 # remains for future use but is no longer dispatched.
 
