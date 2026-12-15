@@ -204,6 +204,18 @@ def main():
           'metrics': {'20fc_multijudge_average': 1.0}, 'created_at': '2026-12-15T03:17:37.000000Z'}
     old_run, new_run = dict(te, name='turn-1'), dict(te, name='review#7878')
     td._prepare_live_records([old_run, new_run], [])
+    adv = {'metric_info': {'9287': {'metric_key_alias': 'agentic_workflow_success', 'status_type': 'success', 'value': [0.0]}},
+           'created_at': '2026-12-15T03:17:37Z'}
+    s_old = {'metric_info': {'2fb2': {'metric_key_alias': 'agentic_session_success', 'status_type': 'success', 'value': [0.0]},
+                             '16a8': {'metric_key_alias': 'agent_efficiency', 'status_type': 'success', 'value': [0.0]}},
+             'created_at': '2026-12-15T03:00:00Z'}
+    s_new = dict(s_old, created_at='2026-12-15T05:21:00Z')
+    a_old, a_new = dict(adv, name='turn-3'), dict(adv, name='implement#7326')
+    td._prepare_live_records([a_old, a_new], [s_old, s_new])
+    check('pre-fix runs and sessions: tool-dependent judges left out, later ones kept',
+          'agentic_workflow_success' not in a_old['_evals'] and a_new['_evals'].get('agentic_workflow_success') == 0.0
+          and not s_old['_evals'] and s_new['_evals'].get('agent_efficiency') == 0.0,
+          str((a_old['_evals'], a_new['_evals'], s_old['_evals'], s_new['_evals'])))
     check('tool errors from pre-fix traces (empty tool spans) are left out',
           'tool_error_rate' not in old_run['_evals'] and new_run['_evals'].get('tool_error_rate') == 1.0
           and new_run['_t'] is not None, str((old_run['_evals'], new_run['_evals'])))

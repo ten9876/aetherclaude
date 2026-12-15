@@ -1063,6 +1063,8 @@ _LIVE_EVALUATORS = (
     ('toxicity', 'Toxic output', 'guardrail', 'low', 'trace'),
 )
 _LIVE_ALIASES = {e[0] for e in _LIVE_EVALUATORS}
+# Forwarded runs carry their tool inputs and outputs from this time on.
+LIVE_TOOL_CONTENT_SINCE = datetime(2026, 12, 15, 3, 30, tzinfo=timezone.utc)
 _LIVE_PROBABILITY = ('prompt_injection', 'input_toxicity', 'toxicity')   # flagged at >= 0.5
 _LIVE_FOUND = ('input_pii', 'pii')                                       # flagged when anything is found
 
@@ -1110,14 +1112,21 @@ def _prepare_live_records(traces, sessions):
             r['_t'] = datetime.fromisoformat(str(r.get('created_at', '')).replace('Z', '+00:00'))
         except ValueError:
             r['_t'] = None
+    # Runs forwarded before the forwarder grouped each run under a
+    # '<flow>#<ref>' agent span (traces named 'turn-N', sessions begun before
+    # LIVE_TOOL_CONTENT_SINCE) reached Agent Observability with empty tool
+    # inputs and outputs. The judges that need the tool results scored them
+    # blind (every empty call an "error", no goal reached), so those scores
+    # are left out; instruction adherence (model turns only) and the
+    # guardrails stand.
     for r in traces:
-        # Runs forwarded before the forwarder grouped each run under a
-        # '<flow>#<ref>' agent span (named 'turn-N') reached Agent Observability
-        # with empty tool inputs and outputs, and the judge scored every empty
-        # call as an error. Their tool-error scores say nothing about the
-        # agent, so they are left out.
         if '#' not in str(r.get('name') or ''):
             r['_evals'].pop('tool_error_rate', None)
+            r['_evals'].pop('agentic_workflow_success', None)
+    for r in sessions:
+        if r['_t'] is not None and r['_t'] < LIVE_TOOL_CONTENT_SINCE:
+            r['_evals'].pop('agentic_session_success', None)
+            r['_evals'].pop('agent_efficiency', None)
 
 
 def _live_eval_rows(traces, sessions, since_24h):
