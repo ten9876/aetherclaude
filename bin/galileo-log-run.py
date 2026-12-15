@@ -21,8 +21,11 @@ import argparse
 import hashlib
 import hmac
 import json
+import glob
 import os
+import re
 import sys
+import time
 import urllib.request
 
 # --- Self-contained ~/.env loader (mirrors eslogger-bridge.py lines 4-14) so we
@@ -38,6 +41,49 @@ if os.path.exists(_ENV_PATH):
 
 DASHBOARD_URL = 'http://localhost:8080/api/eval-ingest'
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
+
+
+def _first_prompt(path, limit=600):
+    """The first user message of a Claude Code transcript (first limit chars)."""
+    try:
+        with open(path, errors='replace') as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get('type') != 'user':
+                    continue
+                c = (rec.get('message') or {}).get('content')
+                if isinstance(c, list):
+                    c = ' '.join(p.get('text', '') for p in c if isinstance(p, dict))
+                return (c or '')[:limit]
+    except OSError:
+        pass
+    return ''
+
+
+def pick_transcript(jsonl, flow, ref, max_age=6 * 3600):
+    """The transcript of this run. run-agent.sh passes the newest transcript in
+    the session folder, but runs that share a folder (reviews in the main
+    workspace) overlap, so the newest can be another run's. Keep it when its
+    prompt names this run; else take the newest recent transcript in the same
+    folder whose prompt does; else keep what was passed."""
+    if not jsonl or not ref:
+        return jsonl
+    mark = re.compile(rf'reviewing PR #{re.escape(ref)}(?!\d)' if flow == 'review'
+                      else rf'#{re.escape(ref)}(?!\d)')
+    if mark.search(_first_prompt(jsonl)):
+        return jsonl
+    now, best = time.time(), None
+    for path in glob.glob(os.path.join(os.path.dirname(jsonl), '*.jsonl')):
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if now - mtime <= max_age and (best is None or mtime > best[0]) and mark.search(_first_prompt(path)):
+            best = (mtime, path)
+    return best[1] if best else jsonl
 
 
 def main():
@@ -56,7 +102,7 @@ def main():
         'flow': args.flow,
         'ref': args.ref,
         'status': args.status,
-        'jsonl_path': args.jsonl,
+        'jsonl_path': pick_transcript(args.jsonl, args.flow, args.ref),
         'log_path': args.log,
     }).encode()
 
