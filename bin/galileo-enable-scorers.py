@@ -9,9 +9,10 @@ continuous evaluation, distinct from the nightly run-eval scorecard.
 
 Two groups:
   guardrail — Splunk-hosted small models (Luna), no model key needed:
-              prompt injection and PII in inputs and outputs
+              prompt injection, PII and toxicity in inputs and outputs
   quality   — LLM judges (instruction adherence, tool errors, action
-              completion per session). These need an
+              advancement per run, action completion and efficiency per
+              session). These need an
               LLM integration in Agent Observability (a provider API key), so
               they are enabled only with SPLUNK_AO_LLM_EVALUATORS=1.
 
@@ -29,10 +30,13 @@ never fails the caller.
 import os
 import sys
 
-GUARDRAIL = ['prompt_injection_luna', 'input_pii', 'output_pii']
+GUARDRAIL = ['prompt_injection_luna', 'input_pii', 'output_pii', 'input_toxicity_luna', 'output_toxicity_luna']
 # agentic_session_success is Action Completion, judged once per session (one
 # issue or PR); the ROI use case in ao-dashboard.py credits value against it.
-QUALITY = ['instruction_adherence', 'tool_error_rate', 'agentic_session_success']
+# agentic_workflow_success (Action Advancement) judges each run, and
+# agent_efficiency each session.
+QUALITY = ['instruction_adherence', 'tool_error_rate', 'agentic_session_success',
+           'agentic_workflow_success', 'agent_efficiency']
 
 
 def main():

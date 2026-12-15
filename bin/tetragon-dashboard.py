@@ -1998,6 +1998,7 @@ def _parse_cache_stats(log):
     return out
 
 import urllib.request as _urlreq
+import gzip
 import uuid
 
 class _NoRedirect(_urlreq.HTTPRedirectHandler):
@@ -7339,7 +7340,13 @@ const st=e.source||'tetragon';
 h+=`<div class="${c}"><span class="tm">${t}</span><span class="tp ${e.type}">${e.type}</span><span class="uid">${e.uid}</span><span class="bin">${e.binary.split('/').pop()}</span><span class="args">${esc(e.args)} ${p} <span class="stag ${st}">${st}</span></span></div>`}
 document.getElementById('evts').innerHTML=h;
 }
+// One poll at a time: the next is scheduled when this one finishes (a slow
+// uplink used to stack them up), and a poll is abandoned after 30 s. Calls from
+// the filter bar refresh at once and share the same timer.
+let _evPollTimer=null,_evPollInFlight=false;
+function _scheduleEvPoll(){clearTimeout(_evPollTimer);_evPollTimer=setTimeout(()=>{if(_evPollInFlight){_scheduleEvPoll();return;}refresh();},REFRESH_MS);}
 function refresh(){
+_evPollInFlight=true;
 const q=document.getElementById('search').value;
 const types=new Set();
 document.querySelectorAll('.filter-bar .fbtn.active').forEach(b=>{
@@ -7350,12 +7357,13 @@ const params=new URLSearchParams();
 if(types.size)params.set('types',Array.from(types).join(','));
 if(q)params.set('q',q);
 const url='/api/events'+(params.toString()?'?'+params.toString():'');
-fetch(url).then(r=>r.json()).then(d=>{
+const fetchOpts=(window.AbortSignal&&AbortSignal.timeout)?{signal:AbortSignal.timeout(30000)}:{};
+fetch(url,fetchOpts).then(r=>r.json()).then(d=>{
 storeData(d);   // ALWAYS first — every modal renders from lastData
 updateHeaderStatus(d.rings);
 if(curView==='ops'){renderOps(d);renderEvents(d.events,d.total,d.filtered||d.total);}
 else if(typeof renderExec==='function'){renderExec(d);}
-}).catch(()=>{})
+}).catch(()=>{}).finally(()=>{_evPollInFlight=false;_scheduleEvPoll();});
 if(curView==='ops')renderEval();
 }
 function updateHeaderStatus(r){
@@ -8166,7 +8174,7 @@ function openOperatorTui(){
 }
 applyView();
 pollTrends();setInterval(pollTrends,TREND_POLL_MS);
-setInterval(refresh,REFRESH_MS);refresh();
+refresh();
 </script><div class="modal-overlay" id="modal" onclick="if(event.target===this)closeModal()">
 <div class="modal">
 <button class="modal-close" onclick="closeModal()">&times;</button>
@@ -11312,10 +11320,9 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path=='/':
-            self.send_response(200);self.send_header('Content-Type','text/html');self.end_headers()
             # Point the static "Galileo console" links at the configured instance
             # (the per-trace deep-links already resolve via GALILEO_CONSOLE).
-            self.wfile.write(HTML.replace('https://app.galileo.ai/', GALILEO_CONSOLE + '/').encode())
+            self._send_body(HTML.replace('https://app.galileo.ai/', GALILEO_CONSOLE + '/').encode(), 'text/html')
         elif self.path == '/leaderboard' or self.path.startswith('/leaderboard?'):
             # Contributor standings page; read from disk per request so a
             # page edit needs no restart.
@@ -12676,8 +12683,8 @@ a{{color:#0a6aba}}
             display = list(reversed(display_src))
             d = {'events': display, 'total': buf_total, 'filtered': filtered_count}
             d.update(build_stats_payload())
-            self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Access-Control-Allow-Origin','*');self.end_headers()
-            self._send_json(d)
+            self._send_body(_redact(json.dumps(d)).encode(), 'application/json',
+                            extra_headers=(('Access-Control-Allow-Origin', '*'),))
         elif self.path.startswith('/api/ring-events'):
             # Per-ring "show me recent events" endpoint backing the
             # showRingEvents() modal. Queries the source's database (not the
@@ -13908,6 +13915,26 @@ a{{color:#0a6aba}}
                 self.send_response(200); self.end_headers(); self.wfile.write(b'Adopted')
         else:
             self.send_response(404); self.end_headers()
+    def _send_body(self, raw, content_type, status=200, extra_headers=()):
+        """Send a complete response, gzipped when the client accepts it. The
+        dashboard reaches viewers through the tunnel on the mini's uplink, so
+        large bodies (the events feed, the page) are compressed here rather
+        than only at Cloudflare's edge."""
+        gz = len(raw) > 4096 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+        if gz:
+            raw = gzip.compress(raw, compresslevel=5)
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        for k, v in extra_headers:
+            self.send_header(k, v)
+        if gz:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self._otel_bytes = len(raw)
+        self.wfile.write(raw)
+
     def _send_json(self, data):
         """Serialize to JSON with final redaction safety net."""
         raw = json.dumps(data)
