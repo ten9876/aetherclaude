@@ -840,6 +840,13 @@ def init_db():
         galileo_trace_url TEXT,
         scores_json TEXT
     )''')
+    # The transcript an agent run was forwarded from, so the run can be sent
+    # to Agent Observability again.
+    try:
+        conn.execute('ALTER TABLE eval_results ADD COLUMN jsonl_path TEXT')
+    except sqlite3.OperationalError as e:
+        if 'duplicate column' not in str(e).lower():
+            raise
     conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_trace_id ON eval_results(trace_id)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_ts ON eval_results(ts)')
     # One Agent Observability session per issue/PR — so every Claude run for #N
@@ -1166,6 +1173,57 @@ def _ao_search(pid, lsid, kind, since_iso, max_pages=10):
     return out
 
 
+# Each forward runs in a child process (tetragon-dashboard.py --ao-forward).
+# The SDK waits on its event-loop pool without a timeout, and a call there can
+# hang for good (seen in start_session); in this process that held a thread
+# and its connections until a restart, and the run never reached Agent
+# Observability. A child that outlives AO_FORWARD_TIMEOUT_SECS is killed, and
+# retried once if it hung before sending any span.
+AO_FORWARD_TIMEOUT_SECS = 150
+# Spans per OTLP upload in the child (OTEL_BSP_MAX_EXPORT_BATCH_SIZE). Agent
+# Observability keeps more span content from many small uploads than from one
+# upload of the whole run.
+AO_EXPORT_BATCH_SIZE = 4
+
+
+def _ao_forward_isolated(entry):
+    """Forward one agent run from a child process; return its console link or None."""
+    label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')}"
+    env = dict(os.environ, OTEL_BSP_MAX_EXPORT_BATCH_SIZE=str(AO_EXPORT_BATCH_SIZE))
+    cmd = [sys.executable, os.path.abspath(__file__), '--ao-forward']
+    for attempt in (1, 2):
+        try:
+            r = subprocess.run(cmd, input=json.dumps(entry), capture_output=True, text=True,
+                               timeout=AO_FORWARD_TIMEOUT_SECS, env=env)
+        except subprocess.TimeoutExpired as te:
+            out = te.stdout.decode('utf-8', 'replace') if isinstance(te.stdout, bytes) else (te.stdout or '')
+            sent = 'stage spans' in out
+            print(f'ao forward {label}: child killed after {AO_FORWARD_TIMEOUT_SECS}s '
+                  f"({'while sending spans' if sent else 'before sending any span'}, attempt {attempt})",
+                  file=sys.stderr)
+            if sent:
+                return None     # spans may already be stored; a retry would duplicate the run
+            continue
+        err = (r.stderr or '').strip()
+        if err:
+            print(f'ao forward {label}: ' + ' | '.join(err.splitlines()[-3:])[:600], file=sys.stderr)
+        for line in reversed((r.stdout or '').splitlines()):
+            if line.startswith('{'):
+                try:
+                    return json.loads(line).get('url')
+                except ValueError:
+                    break
+        return None
+    return None
+
+
+def _ao_forward_child():
+    """--ao-forward: forward the agent run given as JSON on stdin; print stage
+    markers, then {"url": ...} as the last line."""
+    entry = json.load(sys.stdin)
+    url = galileo_forward(entry, progress=lambda stage: print(f'stage {stage}', flush=True))
+    print(json.dumps({'url': url}), flush=True)
+
 _live_scores_cache = {'t': 0.0, 'data': None}
 def _galileo_live_scores(max_age=300):
     """The ten live evaluators on agent-runs as a rolling-24h headline with a 14d
@@ -1307,7 +1365,43 @@ def _operating_notes_loop():
         time.sleep(1800)
 
 
-def galileo_forward(entry):
+# Agent Observability drops span text silently: a run sent as one large
+# upload arrives with every span empty, and a trace keeps roughly its first
+# 117 KB of span text (measured 2026-12-15 with synthetic and real runs). So a
+# run goes out in small uploads (AO_EXPORT_BATCH_SIZE) and its text is fitted
+# to AO_TRACE_CONTENT_BUDGET characters: the prompt once (agent span and first
+# model turn), then tool arguments and results shortened evenly.
+AO_TRACE_CONTENT_BUDGET = 96_000
+AO_TOOL_FIELD_MAX = 1500
+AO_TOOL_FIELD_MIN = 200
+AO_LATER_TURN_INPUT = '(continues after the tool results above)'
+
+
+def _ao_fit_content(t, budget=AO_TRACE_CONTENT_BUDGET):
+    """Fit a parsed trace's span text to budget characters, in place."""
+    def cut(text, n):
+        text = text or ''
+        return text if len(text) <= n else text[:max(0, n - 14)] + ' …[truncated]'
+    first_llm = True
+    fixed = len(t.get('input') or '') + len(t.get('output') or '')
+    tools = []
+    for sp in t['spans']:
+        if sp['kind'] == 'llm':
+            if not first_llm:
+                sp['input'] = AO_LATER_TURN_INPUT
+            first_llm = False
+            fixed += len(sp.get('input') or '') + len(sp.get('output') or '')
+        else:
+            tools.append(sp)
+    if tools:
+        per_field = (budget - fixed) // (2 * len(tools))
+        cap = max(AO_TOOL_FIELD_MIN, min(AO_TOOL_FIELD_MAX, per_field))
+        for sp in tools:
+            sp['input'], sp['output'] = cut(sp.get('input'), cap), cut(sp.get('output'), cap)
+    return t
+
+
+def galileo_forward(entry, progress=None):
     """Log one agent run to Galileo as a multi-span trace. Returns a console URL
     or None. Swallows all errors (missing key, SDK not installed, network) so
     eval logging never blocks the ingest path — mirrors eslogger-bridge's
@@ -1335,7 +1429,7 @@ def galileo_forward(entry):
         ref = entry.get('ref', '')
         status = entry.get('status', 'ok')
         trace_id = entry.get('trace_id', '')
-        t = _parse_claude_trace(entry.get('jsonl_path', ''))
+        t = _ao_fit_content(_parse_claude_trace(entry.get('jsonl_path', '')))
         name = f'{flow}#{ref}' if ref else flow
         tags = [f'flow:{flow}', f'status:{status}'] + ([f'trace:{trace_id[:16]}'] if trace_id else [])
         n_llm = sum(1 for s in t['spans'] if s['kind'] == 'llm')
@@ -1372,6 +1466,8 @@ def galileo_forward(entry):
         logged_trace = logger.start_trace(input=(t['input'] or name), name=name, tags=tags, metadata=meta,
                                           created_at=run_start, duration_ns=run_ns)
         console_trace_id = _ao_console_trace_id(logger, logged_trace)
+        if progress:
+            progress('spans')   # from here on, spans can leave in export batches
         # The SDK exports spans, not the trace record itself, so the run's name,
         # tags and metadata ride on one root agent span that holds every turn.
         logger.add_agent_span(input=(t['input'] or name), name=name, metadata=meta, tags=tags,
@@ -13640,10 +13736,10 @@ a{{color:#0a6aba}}
                 scores_json = json.dumps(entry.get('scores')) if entry.get('scores') is not None else None
                 conn = sqlite3.connect(EVENTS_DB, timeout=30)
                 cur = conn.execute(
-                    'INSERT INTO eval_results (ts, trace_id, flow, ref, status, kind, galileo_trace_url, scores_json) '
-                    'VALUES (?,?,?,?,?,?,?,?)',
+                    'INSERT INTO eval_results (ts, trace_id, flow, ref, status, kind, galileo_trace_url, scores_json, jsonl_path) '
+                    'VALUES (?,?,?,?,?,?,?,?,?)',
                     (ts, entry.get('trace_id', ''), entry.get('flow', 'other'), str(entry.get('ref', '')),
-                     entry.get('status', 'ok'), kind, galileo_url, scores_json))
+                     entry.get('status', 'ok'), kind, galileo_url, scores_json, entry.get('jsonl_path') or None))
                 row_id = cur.lastrowid
                 conn.commit(); conn.close()
                 if kind == 'run':
@@ -13654,14 +13750,20 @@ a{{color:#0a6aba}}
                     # console URL onto the row when the trace lands. The caller
                     # fire-and-forgets the response, so nothing needs the URL inline.
                     def _bg_forward(e, rid):
+                        label, t0 = f"{e.get('flow', 'other')}#{e.get('ref', '')}", time.time()
+                        url = None
                         try:
-                            url = galileo_forward(e)
+                            url = _ao_forward_isolated(e)
                             if url:
                                 c = sqlite3.connect(EVENTS_DB, timeout=30)
                                 c.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, rid))
                                 c.commit(); c.close()
                         except Exception as _be:
                             print(f'eval-ingest bg forward: {_be}', file=sys.stderr)
+                        finally:
+                            if not url:
+                                print(f'ao forward {label} (row {rid}) ended without a link after '
+                                      f'{time.time() - t0:.1f}s', file=sys.stderr)
                     threading.Thread(target=_bg_forward, args=(entry, row_id), daemon=True).start()
                 self.send_response(200); self.end_headers()
                 self.wfile.write(json.dumps({'accepted': 1, 'queued': kind == 'run'}).encode())
@@ -14140,7 +14242,10 @@ for _m in ('GET', 'POST'):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');a=p.parse_args()
+    if a.ao_forward:
+        _ao_forward_child()
+        return
     init_db()
     init_eslogger_db()
     try:

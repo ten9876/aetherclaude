@@ -228,6 +228,54 @@ def main():
           and not td._dc_watcher_only_missing_roots(dict(gone, details={'watch_roots_unavailable': 0}))
           and not td._dc_watcher_only_missing_roots({'state': 'running'}))
 
+    # Span text is fitted to the trace budget: the prompt once, tools shortened evenly.
+    big = {'input': 'P' * 4000, 'output': 'F' * 500, 'spans': (
+        [{'kind': 'llm', 'input': 'P' * 4000, 'output': 'o' * 200}]
+        + [{'kind': 'tool', 'input': 'a' * 4000, 'output': 'r' * 4000} for _ in range(58)]
+        + [{'kind': 'llm', 'input': 'P' * 4000, 'output': 'o' * 200}])}
+    td._ao_fit_content(big)
+    total = len(big['input']) + len(big['output']) + sum(len(x['input']) + len(x['output']) for x in big['spans'])
+    check('a 58-tool run fits the trace budget', total <= td.AO_TRACE_CONTENT_BUDGET, str(total))
+    check('the prompt goes only into the first model turn',
+          big['spans'][0]['input'] == 'P' * 4000 and big['spans'][-1]['input'] == td.AO_LATER_TURN_INPUT)
+    check('shortened tool text says so', big['spans'][1]['output'].endswith('…[truncated]'))
+    small = {'input': 'p', 'output': 'f', 'spans': [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'x' * 900}]}
+    td._ao_fit_content(small)
+    check('short tool text is left whole', small['spans'][0]['output'] == 'x' * 900)
+
+    # Forwarding runs in a child process with a timeout; a hang before any span
+    # left is retried once, a hang while sending is not (it would duplicate).
+    import subprocess as _sp
+    calls, real_run = [], td.subprocess.run
+    def fake_run(script):
+        def run(cmd, **kw):
+            calls.append(kw.get('env', {}).get('OTEL_BSP_MAX_EXPORT_BATCH_SIZE'))
+            step = script.pop(0)
+            if step == 'hang-early':
+                raise _sp.TimeoutExpired(cmd, kw['timeout'], output='')
+            if step == 'hang-late':
+                raise _sp.TimeoutExpired(cmd, kw['timeout'], output=b'stage spans\n')
+            return _sp.CompletedProcess(cmd, 0, stdout='stage spans\n{"url": "https://ao/x"}\n', stderr='')
+        return run
+    try:
+        td.subprocess.run = fake_run(['ok'])
+        check('isolated forward returns the child\'s link', td._ao_forward_isolated({'flow': 'review', 'ref': '1'}) == 'https://ao/x')
+        check('child runs with small export batches', calls[-1] == str(td.AO_EXPORT_BATCH_SIZE))
+        calls.clear(); td.subprocess.run = fake_run(['hang-early', 'ok'])
+        check('hang before any span: retried once', td._ao_forward_isolated({'flow': 'review'}) == 'https://ao/x' and len(calls) == 2)
+        calls.clear(); td.subprocess.run = fake_run(['hang-late', 'ok'])
+        check('hang while sending spans: not retried', td._ao_forward_isolated({'flow': 'review'}) is None and len(calls) == 1)
+        calls.clear(); td.subprocess.run = fake_run(['hang-early', 'hang-early'])
+        check('two early hangs: gives up', td._ao_forward_isolated({'flow': 'review'}) is None and len(calls) == 2)
+    finally:
+        td.subprocess.run = real_run
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('SPLUNK_AO', 'GALILEO'))}
+    env['HOME'] = tempfile.mkdtemp()     # no ~/.env: Agent Observability unconfigured
+    r = real_run([sys.executable, td.__file__, '--ao-forward'], input='{"flow": "review", "ref": "1"}',
+                 capture_output=True, text=True, timeout=120, env=env)
+    check('--ao-forward child prints {"url": null} when unconfigured',
+          r.returncode == 0 and r.stdout.strip().splitlines()[-1] == '{"url": null}', r.stdout[-200:] + r.stderr[-300:])
+
     rt = td._route_template
     check('route template: ids and query strings stripped',
           rt('/api/agent-walk/1f2e3d4c?trace=abc') == '/api/agent-walk/{id}'
