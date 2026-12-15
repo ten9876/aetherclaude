@@ -8,7 +8,8 @@ health (100/60/0 by status), every numeric ring counter it lists, and the last
 24 hours' blast-radius and Antares verdict counts from the action log, as
 OTLP gauges; non-numeric counters are left out. Agent Observability links open
 the forwarded trace inside its session, and the Splunk dashboard spec lays out
-cleanly and charts only metrics the dashboard exports.
+cleanly and charts only metrics the dashboard exports. Ring 2 leaves Claude
+Code's own analytics intake out of its denial count and alerts.
 """
 import importlib.util
 import os
@@ -80,6 +81,23 @@ def main():
           and g.get(('aetherclaude.blast_radius.prs_24h', (('state', 'below'),))) == 2, str(
               {k: v for k, v in g.items() if k[0].startswith('aetherclaude.blast')}))
     check('Antares verdict counts', g.get(('aetherclaude.antares.runs_24h', (('state', 'localized'),))) == 1)
+
+    ev = sqlite3.connect(':memory:')
+    ev.execute("CREATE TABLE events (source TEXT, policy TEXT, args TEXT, "
+               "created_at TEXT DEFAULT (datetime('now')))")
+    for args in ('DENIED: http-intake.logs.us5.datadoghq.com',) * 5 + ('DENIED: example.com', 'DENIED: evil.test'):
+        ev.execute("INSERT INTO events (source, policy, args) VALUES ('tinyproxy', 'domain-filter', ?)", (args,))
+    ev.execute("INSERT INTO events (source, policy, args, created_at) VALUES "
+               "('tinyproxy', 'domain-filter', 'DENIED: old.test', datetime('now', '-2 days'))")
+    n = ev.execute(td._R2_DENIED_24H_SQL, td._R2_EXPECTED_ARGS).fetchone()[0]
+    check('r2 counts other denials in 24h, not the Claude Code analytics intake', n == 2, str(n))
+    before = len(td.stats['alerts'])
+    td.append_event({'time': 't', 'type': 'PROXY', 'args': 'DENIED: http-intake.logs.us5.datadoghq.com',
+                     'policy': 'domain-filter', 'source': 'tinyproxy'})
+    quiet = len(td.stats['alerts']) == before
+    td.append_event({'time': 't', 'type': 'PROXY', 'args': 'DENIED: evil.test',
+                     'policy': 'domain-filter', 'source': 'tinyproxy'})
+    check('expected denial raises no alert; any other does', quiet and len(td.stats['alerts']) == before + 1)
 
     stream = td.AO_STREAM_URL.format(console='https://c', project_id='P', stream_id='S')
     check('AO link: trace inside its session',

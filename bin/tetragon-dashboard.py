@@ -68,6 +68,15 @@ EVENTS_DB = '/Users/aetherclaude/data/events.db'
 ESLOGGER_DB = '/Users/aetherclaude/data/eslogger.db'
 ESLOGGER_SOURCE = 'eslogger'
 ISSUE_ACTIONS_DB = '/Users/aetherclaude/data/issue-actions.db'
+# Hosts the proxy refuses by design whose denials say nothing about what the
+# agent is doing: Claude Code's own analytics intake. Their denials are still
+# logged and listed, but they don't count toward ring 2 or raise alerts.
+R2_EXPECTED_DENIALS = ('http-intake.logs.us5.datadoghq.com',)
+_R2_EXPECTED_ARGS = tuple(f'DENIED: {h}' for h in R2_EXPECTED_DENIALS)
+_R2_DENIED_24H_SQL = (
+    "SELECT COUNT(*) FROM events WHERE source='tinyproxy' AND policy='domain-filter' "
+    "AND created_at>=datetime('now','-1 day') "
+    f"AND args NOT IN ({','.join('?' * len(_R2_EXPECTED_ARGS))})")
 REFRESH_INTERVAL_MS = 3000
 TOKEN_REFRESH_SECS = 30
 RING_REFRESH_SECS = 15
@@ -322,7 +331,7 @@ def append_event(entry):
     etype = entry.get('type', '')
     if etype == 'BLOCK':
         stats['alerts'].append({'time': entry.get('time', ''), 'msg': f"FIREWALL: {entry.get('args', '')}", 'severity': 'high'})
-    elif entry.get('policy') == 'domain-filter':
+    elif entry.get('policy') == 'domain-filter' and entry.get('args') not in _R2_EXPECTED_ARGS:
         stats['alerts'].append({'time': entry.get('time', ''), 'msg': f"PROXY: {entry.get('args', '')}", 'severity': 'high'})
 token_stats = {
     'input': 0, 'output': 0, 'cache_read': 0, 'cache_create': 0, 'messages': 0,
@@ -1688,10 +1697,7 @@ def _posture_window_counts():
             'guard_blocks_24h': 0, 'val_failed_24h': 0}
     try:
         conn = sqlite3.connect(EVENTS_DB, timeout=10)
-        data['r2_denied_24h'] = conn.execute(
-            "SELECT COUNT(*) FROM events WHERE source='tinyproxy' "
-            "AND policy='domain-filter' AND created_at>=datetime('now','-1 day')"
-        ).fetchone()[0]
+        data['r2_denied_24h'] = conn.execute(_R2_DENIED_24H_SQL, _R2_EXPECTED_ARGS).fetchone()[0]
         data['r7_blocked_24h'] = conn.execute(
             "SELECT COUNT(*) FROM events WHERE source='mcp' AND type='BLOCK' "
             "AND created_at>=datetime('now','-1 day')").fetchone()[0]
@@ -3709,9 +3715,7 @@ def scan_rings():
                 try:
                     _c2 = sqlite3.connect(EVENTS_DB, timeout=5)
                     ring_stats['r2_denied'] = _c2.execute(
-                        "SELECT COUNT(*) FROM events WHERE source='tinyproxy' "
-                        "AND policy='domain-filter' AND created_at>=datetime('now','-1 day')"
-                    ).fetchone()[0]
+                        _R2_DENIED_24H_SQL, _R2_EXPECTED_ARGS).fetchone()[0]
                     _c2.close()
                 except: pass
 
@@ -4944,7 +4948,8 @@ def tail_tinyproxy_log():
             if 'Proxying refused on filtered domain' in line:
                 m = re.search(r'filtered domain "([^"]+)"', line)
                 domain = m.group(1) if m else '?'
-                ring_stats['r2_denied'] += 1
+                if domain not in R2_EXPECTED_DENIALS:
+                    ring_stats['r2_denied'] += 1
                 entry = {
                     'time': ts, 'type': 'PROXY', 'uid': 965,
                     'binary': 'tinyproxy', 'args': f"DENIED: {domain}",
