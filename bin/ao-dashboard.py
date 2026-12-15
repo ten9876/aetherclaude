@@ -53,6 +53,20 @@ TOKENS = 'num_total_tokens'
 COST = 'cost'
 
 
+ACTION_COMPLETION = '2fb24ac0-4574-40ab-af9f-589d8ec8ec8e'   # Action Completion (session-level LLM judge)
+
+# Tokenomics ROI: value the agent creates, set against the recorded cost of its
+# runs. A session is one issue or PR across triage, implement and review; it
+# earns value only when the Action Completion judge says it reached its goal.
+ROI_USE_CASES = [
+    {'name': 'AetherSDR maintainer agent',
+     'description': ('Issues and PRs the AetherClaude agent handled to completion for the AetherSDR '
+                     'maintainers. Valued at $25 each (about 15-20 minutes of maintainer time), counted '
+                     'only when the Action Completion judge says the session reached its goal.'),
+     'value_rules': [('Issue or PR handled to completion', ACTION_COMPLETION, '25.00')]},
+]
+
+
 def w(name, wtype, metric, aggregation, desc=None):
     return {'name': name, 'type': wtype, 'metric': metric, 'aggregation': aggregation, 'description': desc}
 
@@ -168,6 +182,27 @@ def apply(api, project, stream):
     return dash['id']
 
 
+def apply_roi(api, project, stream):
+    agent = {'kind': 'log_stream', 'project_id': project, 'log_stream_id': stream}
+    existing = {u.get('name'): u for u in (api.call('GET', '/tokenomics/v1/roi/use-cases') or {}).get('use_cases', [])}
+    for spec in ROI_USE_CASES:
+        draft = {'name': spec['name'], 'description': spec['description'], 'definition': {
+            'match_mode': 'all',
+            'criteria': [{'type': 'agent', 'agent': agent}],
+            'value_rules': [{'position': i, 'label': label, 'value_per_result': value,
+                             'evaluator': {'scorer_id': scorer, 'level': 'session'}}
+                            for i, (label, scorer, value) in enumerate(spec['value_rules'], 1)]}}
+        old = existing.get(spec['name'])
+        if old:
+            out = api.call('PUT', f'/tokenomics/v1/roi/use-cases/{old["id"]}', {'use_case': draft})
+            verb = 'updated'
+        else:
+            out = api.call('POST', '/tokenomics/v1/roi/use-cases', {'use_case': draft})
+            verb = 'created'
+        warnings = (out or {}).get('warnings') or []
+        print(f'ROI use case {spec["name"]}: {verb}' + (f' (warnings: {warnings})' if warnings else ''))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--token-file', default=os.path.expanduser('~/.config/splunk-o11y/ao-token'))
@@ -202,6 +237,7 @@ def main():
         print(f'deleted custom dashboard {a.delete_custom}')
         return 0
     apply(api, a.project, a.stream)
+    apply_roi(api, a.project, a.stream)
     return 0
 
 
