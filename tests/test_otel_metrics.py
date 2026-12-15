@@ -295,6 +295,13 @@ def main():
     td._ao_fit_content(mixed)
     outs = [len(x['output']) for x in mixed['spans'] if x['kind'] == 'tool']
     total = 2 * len(mixed['input']) + 2 * len(mixed['output']) + sum(len(x['input']) + len(x['output']) for x in mixed['spans'])
+    posted = {'input': 'P' * 30000, 'output': 'F' * 1000, 'spans': (
+        [{'kind': 'llm', 'input': 'P' * 30000, 'output': 'o' * 500},
+         {'kind': 'tool', 'input': 'B' * 6000, 'output': '{"state": "COMMENTED"}'}]
+        + [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'r' * 20000} for _ in range(20)])}
+    td._ao_fit_content(posted)
+    check('tool text: the agent\'s own arguments are kept before results are',
+          posted['spans'][1]['input'] == 'B' * 6000 and len(posted['spans'][2]['output']) < 6000, str(len(posted['spans'][2]['output'])))
     check('tool text: short results whole, long ones cut to one common length within the budget',
           outs[0] == 300 and outs[1] == 2000 and len(set(outs[3:])) == 1 and outs[2] <= outs[3] <= td.AO_TOOL_FIELD_MAX
           and outs[3] > 2000 and total <= td.AO_TRACE_CONTENT_BUDGET, str((outs, total)))

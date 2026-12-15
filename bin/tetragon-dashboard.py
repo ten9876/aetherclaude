@@ -1599,8 +1599,8 @@ def _operating_notes_loop():
 # session (every run for #N together) for others, so a run's text is kept to
 # AO_TRACE_CONTENT_BUDGET characters. The prompt goes whole into the trace,
 # the agent span and the first model turn; later turns point back to it. Tool
-# arguments and results share the rest: fields that fit stay whole, the
-# longest are cut to one common length (between AO_TOOL_FIELD_MIN and
+# arguments, then tool results, share the rest: fields that fit stay whole,
+# the longest are cut to one common length (between AO_TOOL_FIELD_MIN and
 # AO_TOOL_FIELD_MAX). Judges treat a cut result as unverified, so the cap is
 # no lower than it needs to be.
 AO_TRACE_CONTENT_BUDGET = 160_000
@@ -1631,19 +1631,31 @@ def _ao_fit_content(t, budget=AO_TRACE_CONTENT_BUDGET):
         else:
             tools.append(sp)
     if tools:
-        lengths = sorted(len(sp.get(k) or '') for sp in tools for k in ('input', 'output'))
-        room, cap = budget - fixed, AO_TOOL_FIELD_MAX
-        # The largest common cap c with sum(min(len, c)) <= room.
-        for i, n in enumerate(lengths):
-            rest = len(lengths) - i
-            if n * rest > room:
-                cap = room // rest
-                break
-            room -= n
-        cap = max(AO_TOOL_FIELD_MIN, min(AO_TOOL_FIELD_MAX, cap))
+        # The agent's own arguments (what it ran, what it posted) first, then
+        # the results in what is left.
+        room = budget - fixed
+        in_cap = _ao_common_cap([len(sp.get('input') or '') for sp in tools],
+                                room - AO_TOOL_FIELD_MIN * len(tools))
         for sp in tools:
-            sp['input'], sp['output'] = cut(sp.get('input'), cap), cut(sp.get('output'), cap)
+            sp['input'] = cut(sp.get('input'), in_cap)
+        room -= sum(len(sp['input']) for sp in tools)
+        out_cap = _ao_common_cap([len(sp.get('output') or '') for sp in tools], room)
+        for sp in tools:
+            sp['output'] = cut(sp.get('output'), out_cap)
     return t
+
+
+def _ao_common_cap(lengths, room):
+    """The largest length c with sum(min(n, c)) <= room, kept within
+    [AO_TOOL_FIELD_MIN, AO_TOOL_FIELD_MAX]."""
+    cap = AO_TOOL_FIELD_MAX
+    for i, n in enumerate(sorted(lengths)):
+        rest = len(lengths) - i
+        if n * rest > room:
+            cap = room // rest
+            break
+        room -= n
+    return max(AO_TOOL_FIELD_MIN, min(AO_TOOL_FIELD_MAX, cap))
 
 
 def galileo_forward(entry, progress=None):
