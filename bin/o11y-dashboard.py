@@ -42,6 +42,9 @@ RINGS = ('r1 firewall (pf), r2 egress proxy, r3 OS telemetry, r4 sandbox, r5 too
          'list, r6 scanners, r7 MCP server, r8 validation, r9 human review')
 
 
+_CC = "filter('service.name', 'aetherclaude-agent')"
+
+
 def _labels(*names):
     return [{'label': lab, 'displayName': name} for lab, name in names]
 
@@ -191,6 +194,28 @@ ROWS = [
                 ".sum(by=['defenseclaw.metric.decision', 'defenseclaw.metric.target_type'])"
                 ".sum(over='1h').publish(label='A')",
                 [('A', 'Decisions')], plot='ColumnChart', legend_dim='defenseclaw.metric.decision'), 6),
+    ]),
+    # Claude Code's own telemetry from agent runs (OpenTelemetry, service
+    # aetherclaude-agent). The agent signs in with a subscription, so cost is
+    # Claude Code's list-price estimate, not a bill.
+    (2, [
+        (series('Claude Code sessions per hour',
+                f"A = data('claude_code.session.count', filter={_CC}).sum().sum(over='1h').publish(label='A')",
+                [('A', 'Sessions')], plot='ColumnChart', time_range=WEEK,
+                desc='Claude Code invocations by the agent (one per skill run).'), 4),
+        (series('Claude Code tokens per hour, by type',
+                f"A = data('claude_code.token.usage', filter={_CC}).sum(by=['type']).sum(over='1h').publish(label='A')",
+                [('A', 'Tokens')], plot='AreaChart', stacked=True, legend_dim='type', time_range=WEEK,
+                desc='input, output, cacheRead and cacheCreation tokens.'), 8),
+    ]),
+    (2, [
+        (series('Claude Code estimated cost per hour, by model',
+                f"A = data('claude_code.cost.usage', filter={_CC}).sum(by=['model']).sum(over='1h').publish(label='A')",
+                [('A', 'USD (list price)')], plot='ColumnChart', legend_dim='model', time_range=WEEK,
+                desc="Claude Code's own estimate at API list prices; the agent runs on a subscription."), 6),
+        (series('Claude Code active time per hour',
+                f"A = (data('claude_code.active_time.total', filter={_CC}).sum().sum(over='1h') / 60).publish(label='A')",
+                [('A', 'Minutes')], plot='ColumnChart', time_range=WEEK), 6),
     ]),
     (2, [
         (series('Agent host: CPU, memory, disk',

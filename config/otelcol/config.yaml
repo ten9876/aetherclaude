@@ -49,12 +49,14 @@ processors:
   attributes/drop_identity:
     actions:
       - {key: user.email, action: delete}
+      - {key: user.account_id, action: delete}
       - {key: user.account_uuid, action: delete}
       - {key: user.id, action: delete}
       - {key: organization.id, action: delete}
   resource/drop_identity:
     attributes:
       - {key: user.email, action: delete}
+      - {key: user.account_id, action: delete}
       - {key: user.account_uuid, action: delete}
       - {key: user.id, action: delete}
       - {key: organization.id, action: delete}
