@@ -13911,8 +13911,9 @@ a{{color:#0a6aba}}
     def _send_json(self, data):
         """Serialize to JSON with final redaction safety net."""
         raw = json.dumps(data)
-        raw = _redact(raw)
-        self.wfile.write(raw.encode())
+        raw = _redact(raw).encode()
+        self._otel_bytes = len(raw)
+        self.wfile.write(raw)
     def log_message(self,*a):pass
 
 # --- Request tracing for Splunk APM (service aetherclaude-dashboard) --------
@@ -13924,6 +13925,7 @@ a{{color:#0a6aba}}
 # OTEL_SERVICE_NAME, and its traces stay separate. Fail-open: without the
 # OpenTelemetry SDK, requests are served untraced.
 DASH_TRACES_URL = os.environ.get('AETHERCLAUDE_OTLP_TRACES_URL', 'http://127.0.0.1:4318/v1/traces')
+SLOW_REQUEST_S = 1.0     # requests at least this slow are also logged to stderr
 _dash_tracer = None
 _ROUTE_ID_RE = re.compile(r'^(?:\d+|[0-9a-fA-F]{7,}|[0-9a-fA-F-]{32,36}|[A-Za-z0-9_-]{24,})$')
 
@@ -13955,6 +13957,8 @@ def _traced_request(fn, method):
         from opentelemetry.trace import SpanKind, Status, StatusCode
         route = _route_template(self.path)
         self._otel_status = None
+        self._otel_bytes = None
+        t0 = time.monotonic()
         with _dash_tracer.start_as_current_span(
                 f'{method} {route}', kind=SpanKind.SERVER, record_exception=False, set_status_on_exception=False,
                 attributes={'http.request.method': method, 'http.route': route}) as span:
@@ -13973,6 +13977,12 @@ def _traced_request(fn, method):
                     span.set_attribute('http.response.status_code', code)
                     if code >= 500:
                         span.set_status(Status(StatusCode.ERROR, str(code)))
+                if self._otel_bytes is not None:
+                    span.set_attribute('http.response.body.size', self._otel_bytes)
+                took = time.monotonic() - t0
+                if took >= SLOW_REQUEST_S:
+                    print(f'slow request: {method} {route} {took:.2f}s status {code} '
+                          f'bytes {self._otel_bytes if self._otel_bytes is not None else "?"}', file=sys.stderr)
     handler.__name__ = fn.__name__
     return handler
 
