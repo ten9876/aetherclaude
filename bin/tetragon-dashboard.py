@@ -916,18 +916,36 @@ def _ao_trace_url(stream_url, session_id, trace_id):
 
 def _parse_claude_trace(path, max_chars=4000, max_spans=60):
     """Parse a Claude Code session transcript into an ordered agent trace.
-    Returns {input, output, spans, in_tokens, out_tokens} where spans is an
-    ordered list of per-turn LLM spans and tool spans:
-      {'kind':'llm', input, output, model, in_tok, out_tok}
-      {'kind':'tool', name, input, output, id}
+    Returns {input, output, spans, in_tokens, out_tokens, context_tokens,
+    start, duration_ns} where spans is an ordered list of per-turn LLM spans and
+    tool spans, each with created_at (datetime or None) and duration_ns:
+      {'kind':'llm', input, output, model, in_tok, out_tok, created_at, duration_ns}
+      {'kind':'tool', name, input, output, id, created_at, duration_ns}
+    Times come from each transcript entry's timestamp: an LLM turn runs from
+    the model's last input (the prompt or a tool result) to the reply, a tool
+    call from the reply that made it to its result. in_tokens counts uncached input; context_tokens adds the cached
+    context each turn re-read.
     The transcript is newline-delimited JSON: {type: user|assistant,
     message: {role, model, content:[...], usage:{input_tokens,output_tokens}}}.
     tool_result blocks (in user messages) are matched back to their tool_use by
     id. Best-effort — returns a minimal structure on any problem so trace
     logging never breaks the ingest path."""
     first_user, last_assistant = '', ''
-    spans, tool_results = [], {}
-    in_tokens = out_tokens = 0
+    spans, tool_results, tool_result_ts = [], {}, {}
+    in_tokens = out_tokens = context_tokens = 0
+    first_ts = last_ts = last_input_ts = None
+
+    def _ts(rec):
+        v = rec.get('timestamp')
+        if not isinstance(v, str):
+            return None
+        try:
+            return datetime.fromisoformat(v.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+
+    def _ns(a, b):
+        return max(0, int((b - a).total_seconds() * 1e9)) if a and b else None
     try:
         with open(path, 'r', errors='replace') as f:
             lines = f.readlines()
@@ -947,6 +965,7 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                         c = p.get('content')
                         txt = c if isinstance(c, str) else (json.dumps(c) if c is not None else '')
                         tool_results[p['tool_use_id']] = (txt or '')[:max_chars]
+                        tool_result_ts[p['tool_use_id']] = _ts(rec)
         # Pass 2: build ordered spans
         for line in lines:
             line = line.strip()
@@ -958,9 +977,14 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                 continue
             msg = rec.get('message') or {}
             role = rec.get('type') or msg.get('role')
+            ts = _ts(rec)
+            if ts:
+                first_ts = first_ts or ts
+                last_ts = ts
             content = msg.get('content')
             parts = content if isinstance(content, list) else ([{'type': 'text', 'text': content}] if isinstance(content, str) else [])
             if role == 'user':
+                last_input_ts = ts or last_input_ts
                 for p in parts:
                     if isinstance(p, dict) and p.get('type') == 'text' and p.get('text') and not first_user:
                         first_user = p['text'][:max_chars]
@@ -970,6 +994,8 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                 ot = int(usage.get('output_tokens', 0) or 0)
                 in_tokens += it
                 out_tokens += ot
+                context_tokens += it + int(usage.get('cache_read_input_tokens', 0) or 0) \
+                    + int(usage.get('cache_creation_input_tokens', 0) or 0)
                 model = msg.get('model') or 'claude-opus'
                 texts = [p['text'] for p in parts if isinstance(p, dict) and p.get('type') == 'text' and p.get('text')]
                 atext = ('\n'.join(texts))[:max_chars]
@@ -977,17 +1003,20 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                     last_assistant = atext
                     if len(spans) < max_spans:
                         spans.append({'kind': 'llm', 'input': first_user or '(context)', 'output': atext,
-                                      'model': model, 'in_tok': it, 'out_tok': ot})
+                                      'model': model, 'in_tok': it, 'out_tok': ot,
+                                      'created_at': last_input_ts or ts, 'duration_ns': _ns(last_input_ts, ts)})
                 for p in parts:
                     if isinstance(p, dict) and p.get('type') == 'tool_use' and len(spans) < max_spans:
                         tid = p.get('id')
                         spans.append({'kind': 'tool', 'name': p.get('name', 'tool'),
                                       'input': json.dumps(p.get('input', {}))[:max_chars],
-                                      'output': tool_results.get(tid, ''), 'id': tid})
+                                      'output': tool_results.get(tid, ''), 'id': tid,
+                                      'created_at': ts, 'duration_ns': _ns(ts, tool_result_ts.get(tid))})
     except Exception:
         pass
     return {'input': first_user, 'output': last_assistant, 'spans': spans,
-            'in_tokens': in_tokens, 'out_tokens': out_tokens}
+            'in_tokens': in_tokens, 'out_tokens': out_tokens, 'context_tokens': context_tokens,
+            'start': first_ts, 'duration_ns': _ns(first_ts, last_ts)}
 
 _galileo_url_cache = None
 def _galileo_console_url():
@@ -1230,8 +1259,14 @@ def galileo_forward(entry):
         t = _parse_claude_trace(entry.get('jsonl_path', ''))
         name = f'{flow}#{ref}' if ref else flow
         tags = [f'flow:{flow}', f'status:{status}'] + ([f'trace:{trace_id[:16]}'] if trace_id else [])
+        n_llm = sum(1 for s in t['spans'] if s['kind'] == 'llm')
+        # Agent Observability metadata values are strings.
         meta = {'flow': flow, 'ref': str(ref), 'status': status, 'aether_trace_id': trace_id or '',
-                'total_input_tokens': t['in_tokens'], 'total_output_tokens': t['out_tokens']}
+                'llm_turns': str(n_llm), 'tool_calls': str(len(t['spans']) - n_llm),
+                'total_input_tokens': str(t['in_tokens']), 'total_output_tokens': str(t['out_tokens']),
+                'context_tokens': str(t.get('context_tokens', 0))}
+        run_start, run_ns = t.get('start'), t.get('duration_ns')
+        ok = str(status).lower() in ('ok', 'success', 'succeeded', 'done', 'completed')
         logger = SplunkAOLogger(project=GALILEO_PROJECT, agent_stream=GALILEO_LOG_STREAM)
         # Group every run for this issue/PR into one Galileo session (created on
         # the first run for #ref, reused thereafter) so the whole lifecycle —
@@ -1255,24 +1290,34 @@ def galileo_forward(entry):
                 sc.close()
             except Exception as _se:
                 print(f'galileo session: {_se}', file=sys.stderr)
-        logged_trace = logger.start_trace(input=(t['input'] or name), name=name, tags=tags, metadata=meta)
+        logged_trace = logger.start_trace(input=(t['input'] or name), name=name, tags=tags, metadata=meta,
+                                          created_at=run_start, duration_ns=run_ns)
         console_trace_id = _ao_console_trace_id(logger, logged_trace)
-        step = 0
+        # The SDK exports spans, not the trace record itself, so the run's name,
+        # tags and metadata ride on one root agent span that holds every turn.
+        logger.add_agent_span(input=(t['input'] or name), name=name, metadata=meta, tags=tags,
+                              created_at=run_start, duration_ns=run_ns, status_code=200 if ok else 500)
+        step = turn = 0
         for s in t['spans']:
             step += 1
             if s['kind'] == 'llm':
+                turn += 1
                 logger.add_llm_span(input=(s['input'] or name), output=(s['output'] or '(no text)'),
                                     model=s['model'], num_input_tokens=s['in_tok'], num_output_tokens=s['out_tok'],
-                                    total_tokens=(s['in_tok'] + s['out_tok']), name=f'turn-{step}', step_number=step)
+                                    total_tokens=(s['in_tok'] + s['out_tok']), name=f'turn-{turn}', step_number=step,
+                                    created_at=s.get('created_at'), duration_ns=s.get('duration_ns'))
             else:
                 logger.add_tool_span(input=(s['input'] or '{}'), output=(s['output'] or ''),
-                                     name=s['name'], tool_call_id=s.get('id'), step_number=step)
+                                     name=s['name'], tool_call_id=s.get('id'), step_number=step,
+                                     created_at=s.get('created_at'), duration_ns=s.get('duration_ns'))
         if not t['spans']:
             # No transcript captured (e.g. run failed before writing JSONL) —
-            # still log a one-span trace so the run is visible in Galileo.
+            # still log a one-span trace so the run is visible.
             logger.add_llm_span(input=(t['input'] or name), output=f'[{status}] no transcript captured',
                                 model='claude-opus', num_input_tokens=0, num_output_tokens=0)
-        logger.conclude(output=(t['output'] or f'[{status}]'))
+        final = t['output'] or f'[{status}]'
+        logger.conclude(output=final, duration_ns=run_ns, status_code=200 if ok else 500)   # agent span
+        logger.conclude(output=final, duration_ns=run_ns)                                    # trace
         logger.flush()
         # Deep-link straight to THIS trace inside its session
         # (.../sessions/<session>?traceId=<id>&tableLevel=traces); falls back to

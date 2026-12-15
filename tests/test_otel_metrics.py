@@ -99,6 +99,34 @@ def main():
                      'policy': 'domain-filter', 'source': 'tinyproxy'})
     check('expected denial raises no alert; any other does', quiet and len(td.stats['alerts']) == before + 1)
 
+    import json as _json
+    tj = os.path.join(d, 't.jsonl')
+    with open(tj, 'w') as f:
+        for rec in (
+            {'type': 'user', 'timestamp': '2026-12-14T10:00:00.000Z', 'message': {'role': 'user', 'content': 'Review PR #1'}},
+            {'type': 'assistant', 'timestamp': '2026-12-14T10:00:04.000Z', 'message': {
+                'role': 'assistant', 'model': 'claude-opus-5-5',
+                'usage': {'input_tokens': 2, 'output_tokens': 50, 'cache_read_input_tokens': 9000},
+                'content': [{'type': 'text', 'text': 'Looking.'},
+                            {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'ls'}}]}},
+            {'type': 'assistant', 'timestamp': '2026-12-14T10:00:04.100Z', 'message': {
+                'role': 'assistant', 'model': 'claude-opus-5-5', 'usage': {'input_tokens': 0, 'output_tokens': 0},
+                'content': [{'type': 'thinking', 'thinking': ''}]}},
+            {'type': 'user', 'timestamp': '2026-12-14T10:00:06.500Z', 'message': {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'tu1', 'content': 'a b'}]}},
+            {'type': 'assistant', 'timestamp': '2026-12-14T10:00:10.000Z', 'message': {
+                'role': 'assistant', 'model': 'claude-opus-5-5', 'usage': {'input_tokens': 3, 'output_tokens': 20},
+                'content': [{'type': 'text', 'text': 'Done.'}]}}):
+            f.write(_json.dumps(rec) + '\n')
+    tr = td._parse_claude_trace(tj)
+    llm1, tool1, llm2 = tr['spans']
+    check('transcript: run start and duration from timestamps',
+          tr['start'].isoformat() == '2026-12-14T10:00:00+00:00' and tr['duration_ns'] == 10_000_000_000, str(tr['start']))
+    check("transcript: LLM turn runs from the model's last input to the reply",
+          llm1['duration_ns'] == 4_000_000_000 and llm2['duration_ns'] == 3_500_000_000)
+    check('transcript: tool call runs from the reply to its result', tool1['duration_ns'] == 2_500_000_000)
+    check('transcript: context tokens include cached input', tr['context_tokens'] == 9005 and tr['in_tokens'] == 5)
+
     stream = td.AO_STREAM_URL.format(console='https://c', project_id='P', stream_id='S')
     check('AO link: trace inside its session',
           td._ao_trace_url(stream, 'SESS', 'T') ==

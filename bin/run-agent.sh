@@ -792,7 +792,9 @@ run_claude() {
         # OTEL_*_EXPORTER=none into ~/.claude/settings.json, and settings env
         # beats the process environment. --settings outranks user settings, so
         # the switches that turn the export on go there; the content switches
-        # (OTEL_LOG_*) stay off as DefenseClaw set them.
+        # (OTEL_LOG_*) stay off as DefenseClaw set them. claude -p doesn't flush
+        # metrics on exit, so a call sends only what it recorded up to its last
+        # periodic export: the short interval keeps that loss to a few seconds.
         local telemetry_settings='{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"1","CLAUDE_CODE_ENHANCED_TELEMETRY_BETA":"1","OTEL_METRICS_EXPORTER":"otlp","OTEL_TRACES_EXPORTER":"otlp","OTEL_LOGS_EXPORTER":"none"}}'
         env \
             ${env_strip[@]+"${env_strip[@]}"} \
@@ -802,7 +804,8 @@ run_claude() {
             CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
             OTEL_METRICS_EXPORTER=otlp OTEL_TRACES_EXPORTER=otlp OTEL_LOGS_EXPORTER=none \
             OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
-            OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta OTEL_METRIC_EXPORT_INTERVAL=60000 \
+            OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta OTEL_METRIC_EXPORT_INTERVAL=5000 \
+            OTEL_BSP_SCHEDULE_DELAY=2000 \
             OTEL_SERVICE_NAME=aetherclaude-agent \
             OTEL_RESOURCE_ATTRIBUTES="aetherclaude.trace_id=${AETHER_TRACE_ID:-none},aetherclaude.run=${LOCK_KEY:-none}" \
             claude -p "$prompt" \
