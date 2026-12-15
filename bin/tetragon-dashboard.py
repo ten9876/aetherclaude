@@ -3464,6 +3464,8 @@ def mirror_watch():
 # subsystems must be running, retention must be healthy, and launchd must
 # not be respawning it. A condition that lasts DC_GATEWAY_GRACE raises a
 # critical alert and turns the scanners control red in the posture score.
+# DefenseClaw's hooks fail closed when the gateway doesn't answer: agent
+# sessions, prompts and tool calls are refused until it does.
 DC_GATEWAY_HEALTH = 'http://127.0.0.1:18970/health'
 DC_GATEWAY_JOB = 'system/com.aetherclaude.dc-gateway'
 DC_GATEWAY_CHECK_SECS = 60
@@ -3541,7 +3543,7 @@ def dc_gateway_watch():
             if down and (reason.split(' (')[0] != (alerted['reason'] or '').split(' (')[0]
                          or now - alerted['at'] > DC_GATEWAY_REALERT_SECS):
                 stats['alerts'].append({'time': now_utc_iso(), 'severity': 'critical',
-                                        'msg': f'DEFENSECLAW GATEWAY: {reason} — guardrail hooks fail open while it is down'})
+                                        'msg': f'DEFENSECLAW GATEWAY: {reason} — agent runs are blocked while it is down (its hooks refuse prompts and tool calls)'})
                 alerted = {'reason': reason, 'at': now}
             elif not reason:
                 alerted = {'reason': None, 'at': 0.0}
