@@ -373,67 +373,88 @@ def main():
         check('two early hangs: gives up', td._ao_forward_isolated({'flow': 'review'}) is None and len(calls) == 2)
     finally:
         td.subprocess.run = real_run
-    # Every forwarded run is checked; a blank one is deleted and sent again
-    # after a wait, a bounded number of times, inside the hourly span budget.
+    # One paced queue: new runs first, sends spaced by their span counts,
+    # resends inside the hourly budget; every send checked, a blank run sent
+    # again after a wait, a bounded number of times.
     td.EVENTS_DB = os.path.join(tempfile.mkdtemp(), 'events.db')
     td.init_db()
-    fake = {'kept': {}, 'deleted': [], 'sent': [], 'next': iter(['T2', 'T3', 'T4'])}
-    saved = (td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans)
+    td.init_db()   # the column migration is idempotent
+    fake = {'kept': {}, 'deleted': [], 'sent': [], 'next': iter(['T2', 'T3', 'T4', 'T5', 'T6'])}
+    saved = (td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans, td._ao_enabled)
     td._ao_trace_kept = lambda tid: fake['kept'].get(tid, (0, 0))
     td._ao_delete_trace = lambda tid: fake['deleted'].append(tid)
     def fake_forward(e):
         fake['sent'].append(e['ref'])
-        return f"https://c/x/sessions/S?traceId={next(fake['next'])}&tableLevel=traces"
+        return f"https://c/#/x/sessions/S?traceId={next(fake['next'])}&tableLevel=traces"
     td._ao_forward_isolated = fake_forward
     td._ao_run_spans = lambda e: 30
+    td._ao_enabled = lambda: True
     def queued(rid=1):
         c = sqlite3.connect(td.EVENTS_DB)
-        r = c.execute('SELECT trace_id, state, due, attempts FROM ao_resend WHERE row_id=?', (rid,)).fetchone()
+        r = c.execute('SELECT trace_id, state, due, attempts, priority FROM ao_resend WHERE row_id=?', (rid,)).fetchone()
         c.close()
         return r
+    gap = 30 * 60 / td.AO_SPANS_PER_MIN
     try:
         c = sqlite3.connect(td.EVENTS_DB)
-        c.execute("INSERT INTO eval_results (id, kind, flow, ref) VALUES (1, 'run', 'review', '7')")
+        c.execute("INSERT INTO eval_results (id, kind, flow, ref) VALUES (1, 'run', 'review', '7'), (2, 'run', 'review', '8'), "
+                  "(3, 'run', 'review', '9')")
         c.commit()
         entry = {'flow': 'review', 'ref': '7', 'jsonl_path': '/x'}
-        t0 = 1_000_000.0
-        td._ao_queue(c, 1, entry, 'T1', 'check', t0, sent_at=t0 - 200)
+        td._ao_queue(c, 2, {'flow': 'review', 'ref': '8', 'jsonl_path': '/x'}, 'OLD8', 'send', 0)   # a resend
         c.close()
-        td._ao_resend_tick(now=t0)
-        check('resend: not searchable yet -> checked again shortly', queued()[1] == 'check' and queued()[2] == t0 + 120, str(queued()))
-        fake['kept']['T1'] = (0, 25)
-        td._ao_resend_tick(now=t0 + 120)
-        check('resend: blank run waits, then goes again', queued()[1] == 'send' and queued()[2] == t0 + 120 + td.AO_RESEND_WAIT, str(queued()))
-        later = t0 + 120 + td.AO_RESEND_WAIT
-        td._ao_note_send(td.AO_HOURLY_SPAN_BUDGET - 10)
-        td._ao_resend_tick(now=later)
-        check('resend: held while the hour\'s spans would pass the budget', not fake['sent'] and queued()[2] == later + 300, str(queued()))
-        c = sqlite3.connect(td.EVENTS_DB); c.execute('DELETE FROM ao_sends'); c.commit()
-        check('resend: no burst — held while the last 15 minutes are near the limit',
-              not td._ao_send_has_room(c, time.time(), td.AO_BURST_SPANS + 1)
-              and td._ao_send_has_room(c, time.time(), 30))
-        c.execute('INSERT INTO ao_sends VALUES (?, ?)', (time.time() - 60, td.AO_BURST_SPANS - 20))
-        c.commit()
-        check('resend: a recent send counts against the burst window', not td._ao_send_has_room(c, time.time(), 30))
-        c.execute('DELETE FROM ao_sends'); c.commit(); c.close()
-        td._ao_resend_tick(now=later + 300)
+        td.ao_forward_later(1, dict(entry, scores={'x': 1}))
+        check('new run queued to send first, with only the forwarding fields',
+              queued(1)[1] == 'send' and queued(1)[4] == 1, str(queued(1)))
+        now = time.time()
+        td._ao_resend_tick(now=now)
         c = sqlite3.connect(td.EVENTS_DB)
         url = c.execute('SELECT galileo_trace_url FROM eval_results WHERE id=1').fetchone()[0]
         c.close()
-        check('resend: old trace deleted, run sent, row relinked, new trace queued for a check',
-              fake['deleted'] == ['T1'] and fake['sent'] == ['7'] and 'traceId=T2' in url
-              and queued()[:2] == ('T2', 'check') and queued()[3] == 1, str((fake, url, queued())))
-        fake['kept']['T2'] = (24, 25)
-        td._ao_resend_tick(now=time.time() + td.AO_VERIFY_DELAY + 1)
-        check('resend: a whole run leaves the queue', queued() is None)
+        check('queue: the new run goes before the waiting resend; row linked; check queued',
+              fake['sent'] == ['7'] and 'traceId=T2' in url and queued(1)[:2] == ('T2', 'check') and queued(1)[3] == 1
+              and queued(2)[1] == 'send', str((fake['sent'], url, queued(1))))
+        td._ao_resend_tick(now=now + gap - 30)
+        check('queue: the next send waits until the last one\'s spans have refilled', fake['sent'] == ['7'])
+        td._ao_resend_tick(now=now + gap + 1)
+        check('queue: then the resend goes, replacing its old trace',
+              fake['sent'] == ['7', '8'] and fake['deleted'] == ['OLD8'] and queued(2)[:2] == ('T3', 'check'),
+              str((fake, queued(2))))
         c = sqlite3.connect(td.EVENTS_DB)
-        td._ao_queue(c, 1, entry, 'T9', 'check', 0, attempts=td.AO_RESEND_MAX, sent_at=0)
+        c.execute('DELETE FROM ao_sends')
+        c.execute('INSERT INTO ao_sends VALUES (?, ?)', (now - 3000, td.AO_HOURLY_SPAN_BUDGET - 10))
+        td._ao_queue(c, 3, {'flow': 'review', 'ref': '9', 'jsonl_path': '/x'}, None, 'send', 0)
+        c.close()
+        td._ao_resend_tick(now=now)
+        check('queue: a resend waits while the hour\'s sends would pass the budget', fake['sent'] == ['7', '8'])
+        td.ao_forward_later(3, {'flow': 'review', 'ref': '9', 'jsonl_path': '/x'})
+        td._ao_resend_tick(now=time.time() + 1)
+        check('queue: a new run is not held by the hourly budget', fake['sent'] == ['7', '8', '9'], str(fake['sent']))
+
+        c = sqlite3.connect(td.EVENTS_DB)
+        td._ao_queue(c, 1, entry, 'T1', 'check', 0, attempts=1, sent_at=now - 200)
+        c.close()
+        td._ao_resend_tick(now=now)
+        check('check: not searchable yet -> checked again shortly', queued()[1] == 'check' and queued()[2] == now + 120, str(queued()))
+        fake['kept']['T1'] = (0, 25)
+        td._ao_resend_tick(now=now + 120)
+        check('check: a blank run is sent again after a wait, behind new runs',
+              queued()[1] == 'send' and queued()[2] == now + 120 + td.AO_RESEND_WAIT and queued()[4] == 0, str(queued()))
+        fake['kept']['T1'] = (24, 25)
+        c = sqlite3.connect(td.EVENTS_DB)
+        td._ao_queue(c, 1, entry, 'T1', 'check', 0, attempts=1, sent_at=0)
+        c.close()
+        td._ao_resend_tick(now=now)
+        check('check: a whole run leaves the queue', queued() is None)
+        c = sqlite3.connect(td.EVENTS_DB)
+        td._ao_queue(c, 1, entry, 'T9', 'check', 0, attempts=td.AO_SEND_MAX, sent_at=0)
         c.close()
         fake['kept']['T9'] = (1, 25)
-        td._ao_resend_tick(now=t0)
-        check('resend: gives up after the last attempt', queued() is None and len(fake['sent']) == 1)
+        td._ao_resend_tick(now=now)
+        check('check: gives up after the last send', queued() is None)
     finally:
-        td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans = saved
+        td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans, td._ao_enabled = saved
+    t0 = time.time()
     c = sqlite3.connect(td.EVENTS_DB)
     c.execute("INSERT INTO eval_results (id, kind, flow, ref, ts, jsonl_path, galileo_trace_url) VALUES "
               "(5, 'run', 'review', '9', '2026-12-15T10:00:00Z', '/x', 'https://c/#/s/S?traceId=T5&x=1'), "

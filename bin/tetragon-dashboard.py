@@ -859,8 +859,9 @@ def init_db():
         session_id TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )''')
-    # Forwarded runs waiting to be checked or sent again (ao_resend_worker),
-    # keyed by eval_results.id, and the spans each send carried (pacing).
+    # Agent runs waiting to be sent to Agent Observability, checked, or sent
+    # again (ao_resend_worker), keyed by eval_results.id; priority 1 = a new
+    # run. ao_sends: the spans each send carried (pacing).
     conn.execute('''CREATE TABLE IF NOT EXISTS ao_resend (
         row_id INTEGER PRIMARY KEY,
         entry TEXT NOT NULL,
@@ -870,6 +871,11 @@ def init_db():
         attempts INTEGER NOT NULL DEFAULT 0,
         sent_at REAL
     )''')
+    try:
+        conn.execute('ALTER TABLE ao_resend ADD COLUMN priority INTEGER NOT NULL DEFAULT 0')
+    except sqlite3.OperationalError as e:
+        if 'duplicate column' not in str(e).lower():
+            raise
     conn.execute('CREATE TABLE IF NOT EXISTS ao_sends (ts REAL NOT NULL, spans INTEGER NOT NULL)')
     # Defense Posture history — one snapshot every ~300s from scan_rings
     # (288 rows/day, pruned >30d by db_pruner). Powers the exec view's
@@ -1292,24 +1298,25 @@ def _ao_forward_child():
     print(json.dumps({'url': url}), flush=True)
 
 
-# --- Agent Observability: check every forwarded run, resend blank ones -------
-# Splunk limits "AI spans" org-wide (a burst of ~150, refilling at ~4-5 a
-# minute, 2026-12-15); a span over the limit is stored without its text, and
-# the evaluators then score an empty run. Every forwarded run is checked once
-# its spans are searchable. A run with under AO_MIN_KEPT of its spans whole is
-# deleted and sent again after AO_RESEND_WAIT, at most AO_RESEND_MAX times.
-# Live runs go out at once; resends (and runs queued with --ao-requeue) wait
-# until the spans sent in the last hour leave room under AO_HOURLY_SPAN_BUDGET
-# and those in the last AO_BURST_WINDOW under AO_BURST_SPANS (about what the
-# limit refills in that time), so they never go out in a burst.
+# --- Agent Observability: one paced send queue, every run checked -----------
+# Splunk limits "AI spans" org-wide: about 4-5 a minute on average, and a
+# second run sent within a minute or two of another loses most of its text
+# (no minute on 2026-12-15 kept more than 43). A span over the limit is
+# stored without its text, and the evaluators then score an empty run. So
+# every forward goes through one queue (ao_resend_worker): after a send of n
+# spans the next waits n / AO_SPANS_PER_MIN minutes; new runs go before
+# resends, and resends (and runs queued with --ao-requeue) also wait while
+# the last hour's sends pass AO_HOURLY_SPAN_BUDGET, leaving room for new
+# runs. Each sent run is checked once its spans are searchable; one with
+# under AO_MIN_KEPT of its spans whole is deleted and sent again after
+# AO_RESEND_WAIT, up to AO_SEND_MAX sends in all.
+AO_SPANS_PER_MIN = 4
 AO_VERIFY_DELAY = 180
 AO_INGEST_GRACE = 15 * 60
 AO_RESEND_WAIT = 20 * 60
-AO_RESEND_MAX = 3
+AO_SEND_MAX = 4
 AO_MIN_KEPT = 0.9
 AO_HOURLY_SPAN_BUDGET = 200
-AO_BURST_WINDOW = 15 * 60
-AO_BURST_SPANS = 60
 _ao_ids_cache = {}
 
 
@@ -1358,82 +1365,99 @@ def _ao_run_spans(entry):
     return len(_parse_claude_trace(entry.get('jsonl_path') or '')['spans']) + 1
 
 
-def _ao_note_send(spans, conn=None):
-    own = conn is None
-    conn = conn or sqlite3.connect(EVENTS_DB, timeout=30)
-    try:
-        conn.execute('INSERT INTO ao_sends (ts, spans) VALUES (?,?)', (time.time(), spans))
-        conn.execute('DELETE FROM ao_sends WHERE ts < ?', (time.time() - 7200,))
-        conn.commit()
-    finally:
-        if own:
-            conn.close()
-
-
 def _ao_spans_since(conn, since):
     return conn.execute('SELECT COALESCE(SUM(spans), 0) FROM ao_sends WHERE ts >= ?', (since,)).fetchone()[0]
 
 
-def _ao_send_has_room(conn, now, spans):
-    return (_ao_spans_since(conn, now - 3600) + spans <= AO_HOURLY_SPAN_BUDGET
-            and _ao_spans_since(conn, now - AO_BURST_WINDOW) + spans <= AO_BURST_SPANS)
+def _ao_paced(conn, now):
+    """True once the last send's spans have had time to refill."""
+    last = conn.execute('SELECT ts, spans FROM ao_sends ORDER BY ts DESC LIMIT 1').fetchone()
+    return last is None or now >= last[0] + last[1] * 60 / AO_SPANS_PER_MIN
 
 
-def _ao_queue(conn, row_id, entry, trace_id, state, due, attempts=0, sent_at=None):
-    conn.execute('INSERT OR REPLACE INTO ao_resend (row_id, entry, trace_id, state, due, attempts, sent_at) '
-                 'VALUES (?,?,?,?,?,?,?)', (row_id, json.dumps(entry), trace_id, state, due, attempts, sent_at))
+def _ao_queue(conn, row_id, entry, trace_id, state, due, attempts=0, sent_at=None, priority=0):
+    conn.execute('INSERT OR REPLACE INTO ao_resend (row_id, entry, trace_id, state, due, attempts, sent_at, priority) '
+                 'VALUES (?,?,?,?,?,?,?,?)',
+                 (row_id, json.dumps(entry), trace_id, state, due, attempts, sent_at, priority))
     conn.commit()
 
 
+def _ao_check(conn, now, row_id, entry, trace_id, attempts, sent_at):
+    label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')} (row {row_id})"
+    kept, total = _ao_trace_kept(trace_id) if trace_id else (0, 0)
+    if not total and now - (sent_at or 0) < AO_INGEST_GRACE:
+        conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 120, row_id))
+    elif total and kept / total >= AO_MIN_KEPT:
+        conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,))
+    elif attempts >= AO_SEND_MAX:
+        print(f'ao verify {label}: {kept}/{total} spans kept their text after {attempts} sends; giving up',
+              file=sys.stderr)
+        conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,))
+    else:
+        print(f'ao verify {label}: {kept}/{total} spans kept their text; resending in '
+              f'{AO_RESEND_WAIT // 60} min', file=sys.stderr)
+        conn.execute("UPDATE ao_resend SET state='send', priority=0, due=? WHERE row_id=?",
+                     (now + AO_RESEND_WAIT, row_id))
+    conn.commit()
+
+
+def _ao_send(conn, row_id, entry, trace_id, attempts, priority):
+    """Send one queued run (replacing its old trace) and queue its check."""
+    label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')} (row {row_id})"
+    if trace_id:
+        _ao_delete_trace(trace_id)
+    t0 = time.time()
+    conn.execute('INSERT INTO ao_sends (ts, spans) VALUES (?,?)', (t0, _ao_run_spans(entry)))
+    conn.execute('DELETE FROM ao_sends WHERE ts < ?', (t0 - 7200,))
+    conn.commit()
+    url = _ao_forward_isolated(entry)
+    new_id = _ao_trace_id_from_url(url)
+    if url:
+        conn.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, row_id))
+    if new_id:
+        _ao_queue(conn, row_id, entry, new_id, 'check', time.time() + AO_VERIFY_DELAY, attempts + 1,
+                  time.time(), priority)
+    elif attempts + 1 >= AO_SEND_MAX:
+        print(f'ao send {label}: no trace after {attempts + 1} sends ({time.time() - t0:.0f}s); giving up',
+              file=sys.stderr)
+        conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
+    else:
+        print(f'ao send {label}: no trace ({time.time() - t0:.0f}s); trying again in '
+              f'{AO_RESEND_WAIT // 60} min', file=sys.stderr)
+        _ao_queue(conn, row_id, entry, None, 'send', time.time() + AO_RESEND_WAIT, attempts + 1)
+
+
 def _ao_resend_tick(now=None):
-    """One pass over the due checks and at most one due resend."""
+    """Check the runs that are due, then send at most one: a new run first,
+    else a resend, once the pace (and for resends the hourly budget) allows."""
     now = now or time.time()
     conn = sqlite3.connect(EVENTS_DB, timeout=30)
     try:
-        due = conn.execute('SELECT row_id, entry, trace_id, state, attempts, sent_at FROM ao_resend '
-                           'WHERE due <= ? ORDER BY due', (now,)).fetchall()
-        sent_one = False
-        for row_id, entry_json, trace_id, state, attempts, sent_at in due:
-            entry = json.loads(entry_json)
-            label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')} (row {row_id})"
-            if state == 'check':
-                kept, total = _ao_trace_kept(trace_id) if trace_id else (0, 0)
-                if not total and now - (sent_at or 0) < AO_INGEST_GRACE:
-                    conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 120, row_id)); conn.commit()
-                    continue
-                if total and kept / total >= AO_MIN_KEPT:
-                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
-                    continue
-                if attempts >= AO_RESEND_MAX:
-                    print(f'ao verify {label}: {kept}/{total} spans kept their text after {attempts} resends; '
-                          f'giving up', file=sys.stderr)
-                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
-                    continue
-                print(f'ao verify {label}: {kept}/{total} spans kept their text; resending in '
-                      f'{AO_RESEND_WAIT // 60} min', file=sys.stderr)
-                conn.execute("UPDATE ao_resend SET state='send', due=? WHERE row_id=?", (now + AO_RESEND_WAIT, row_id))
-                conn.commit()
-            elif state == 'send' and not sent_one:
-                spans = _ao_run_spans(entry)
-                if not _ao_send_has_room(conn, now, spans):
-                    conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 300, row_id)); conn.commit()
-                    continue
-                sent_one = True
-                if trace_id:
-                    _ao_delete_trace(trace_id)
-                _ao_note_send(spans, conn)
-                url = _ao_forward_isolated(entry)
-                new_id = _ao_trace_id_from_url(url)
-                if url:
-                    conn.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, row_id))
-                if new_id:
-                    _ao_queue(conn, row_id, entry, new_id, 'check', time.time() + AO_VERIFY_DELAY,
-                              attempts + 1, time.time())
-                elif attempts + 1 >= AO_RESEND_MAX:
-                    print(f'ao resend {label}: no trace after {attempts + 1} sends; giving up', file=sys.stderr)
-                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
-                else:
-                    _ao_queue(conn, row_id, entry, None, 'send', now + AO_RESEND_WAIT, attempts + 1)
+        for row_id, entry_json, trace_id, attempts, sent_at in conn.execute(
+                "SELECT row_id, entry, trace_id, attempts, sent_at FROM ao_resend "
+                "WHERE state='check' AND due <= ? ORDER BY due", (now,)).fetchall():
+            _ao_check(conn, now, row_id, json.loads(entry_json), trace_id, attempts, sent_at)
+        nxt = conn.execute("SELECT row_id, entry, trace_id, attempts, priority FROM ao_resend "
+                           "WHERE state='send' AND due <= ? ORDER BY priority DESC, due LIMIT 1", (now,)).fetchone()
+        if not nxt or not _ao_paced(conn, now):
+            return
+        row_id, entry_json, trace_id, attempts, priority = nxt
+        entry = json.loads(entry_json)
+        if not priority and _ao_spans_since(conn, now - 3600) + _ao_run_spans(entry) > AO_HOURLY_SPAN_BUDGET:
+            return
+        _ao_send(conn, row_id, entry, trace_id, attempts, priority)
+    finally:
+        conn.close()
+
+
+def ao_forward_later(row_id, entry):
+    """Queue a newly recorded run to be sent to Agent Observability."""
+    if not _ao_enabled():
+        return
+    conn = sqlite3.connect(EVENTS_DB, timeout=30)
+    try:
+        keep = {k: entry.get(k) for k in ('flow', 'ref', 'status', 'trace_id', 'jsonl_path')}
+        _ao_queue(conn, row_id, keep, None, 'send', time.time(), priority=1)
     finally:
         conn.close()
 
@@ -1445,7 +1469,7 @@ def ao_resend_worker():
                 _ao_resend_tick()
             except Exception as e:
                 _log_exc('ao_resend_worker', e)
-        time.sleep(30)
+        time.sleep(15)
 
 
 def _ao_requeue(since_iso, whole=False):
@@ -14019,34 +14043,10 @@ a{{color:#0a6aba}}
                 row_id = cur.lastrowid
                 conn.commit(); conn.close()
                 if kind == 'run':
-                    # Forward to Galileo OFF the request path: via-proxy latency to
-                    # the remote instance can exceed the caller's short client
-                    # timeout (galileo-log-run.py = 5s), and holding the handler
-                    # open risks a BrokenPipe. Ack immediately and backfill the
-                    # console URL onto the row when the trace lands. The caller
-                    # fire-and-forgets the response, so nothing needs the URL inline.
-                    def _bg_forward(e, rid):
-                        label, t0 = f"{e.get('flow', 'other')}#{e.get('ref', '')}", time.time()
-                        url = None
-                        try:
-                            _ao_note_send(_ao_run_spans(e))
-                            url = _ao_forward_isolated(e)
-                            if url:
-                                c = sqlite3.connect(EVENTS_DB, timeout=30)
-                                c.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, rid))
-                                c.commit()
-                                new_id = _ao_trace_id_from_url(url)
-                                if new_id:
-                                    _ao_queue(c, rid, e, new_id, 'check', time.time() + AO_VERIFY_DELAY,
-                                              sent_at=time.time())
-                                c.close()
-                        except Exception as _be:
-                            print(f'eval-ingest bg forward: {_be}', file=sys.stderr)
-                        finally:
-                            if not url:
-                                print(f'ao forward {label} (row {rid}) ended without a link after '
-                                      f'{time.time() - t0:.1f}s', file=sys.stderr)
-                    threading.Thread(target=_bg_forward, args=(entry, row_id), daemon=True).start()
+                    # Sent to Agent Observability off the request path, by the
+                    # paced send queue (ao_resend_worker), which links the
+                    # console trace onto the row once it lands.
+                    ao_forward_later(row_id, entry)
                 self.send_response(200); self.end_headers()
                 self.wfile.write(json.dumps({'accepted': 1, 'queued': kind == 'run'}).encode())
             except Exception as e:
