@@ -814,11 +814,13 @@ run_claude() {
         declare -F otel_traceparent >/dev/null && _tp="$(otel_traceparent)"
         [ -n "$_tp" ] && tp_env=(TRACEPARENT="$_tp")
         local telemetry_settings='{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"1","CLAUDE_CODE_ENHANCED_TELEMETRY_BETA":"1","OTEL_METRICS_EXPORTER":"otlp","OTEL_TRACES_EXPORTER":"otlp","OTEL_LOGS_EXPORTER":"none"}}'
+        # env takes its -u options before any NAME=VALUE: TRACEPARENT goes with
+        # the assignments, never ahead of an option.
         env \
             ${env_strip[@]+"${env_strip[@]}"} \
-            ${tp_env[@]+"${tp_env[@]}"} \
             -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
             HOME="$HOME" PATH="$PATH" \
+            ${tp_env[@]+"${tp_env[@]}"} \
             HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
             CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
             OTEL_METRICS_EXPORTER=otlp OTEL_TRACES_EXPORTER=otlp OTEL_LOGS_EXPORTER=none \

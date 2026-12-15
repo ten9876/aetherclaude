@@ -76,7 +76,7 @@ def pricing_functions(path, names):
 
 
 class ReviewModelTests(unittest.TestCase):
-    def run_wrapper(self, extra_args):
+    def run_wrapper(self, extra_args, traceparent=None):
         with tempfile.TemporaryDirectory(prefix='review-model-') as tmp:
             scratch = Path(tmp)
             capture = scratch / 'args.json'
@@ -85,7 +85,9 @@ class ReviewModelTests(unittest.TestCase):
                 '#!' + sys.executable + '\n'
                 'import json, os, sys\n'
                 'with open(os.environ["REVIEW_TEST_ARGS"], "w") as f:\n'
-                '    json.dump(sys.argv[1:], f)\n')
+                '    json.dump(sys.argv[1:], f)\n'
+                'with open(os.environ["REVIEW_TEST_ARGS"] + ".tp", "w") as f:\n'
+                '    f.write(os.environ.get("TRACEPARENT", ""))\n')
             fake_claude.chmod(0o755)
             for name, body in {
                 'uuidgen': 'echo 00000000-0000-4000-8000-000000000001',
@@ -102,13 +104,23 @@ class ReviewModelTests(unittest.TestCase):
                 'CLAUDE_HARD_CEILING=60; CLAUDE_MAX_IDLE=60',
                 'log() { :; }',
                 'log_galileo_run() { :; }',
+                *([f'otel_traceparent() {{ echo {shlex.quote(traceparent)}; }}'] if traceparent else []),
                 shell_function('run_claude'),
                 'run_claude "review prompt with spaces" ' + shlex.quote(str(scratch / 'run.log'))
                 + ''.join(' ' + shlex.quote(arg) for arg in extra_args),
             ])
             subprocess.run([shutil.which('bash'), '-c', command], env=env,
                            check=True, capture_output=True, text=True, timeout=15)
+            self.last_traceparent = Path(str(capture) + '.tp').read_text()
             return json.loads(capture.read_text())
+
+    def test_traceparent_reaches_claude_through_env(self):
+        # env takes its -u options before NAME=VALUE pairs; a TRACEPARENT placed
+        # ahead of an option made env exec "-u" and every Claude run fail.
+        tp = '00-' + 'ab' * 16 + '-' + 'cd' * 8 + '-01'
+        args = self.run_wrapper([], traceparent=tp)
+        self.assertEqual(self.last_traceparent, tp)
+        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-5')
 
     def test_all_orchestrator_callers_use_opus_5_5(self):
         args = self.run_wrapper([])
