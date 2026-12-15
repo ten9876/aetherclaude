@@ -408,7 +408,14 @@ def main():
         td._ao_note_send(td.AO_HOURLY_SPAN_BUDGET - 10)
         td._ao_resend_tick(now=later)
         check('resend: held while the hour\'s spans would pass the budget', not fake['sent'] and queued()[2] == later + 300, str(queued()))
-        c = sqlite3.connect(td.EVENTS_DB); c.execute('DELETE FROM ao_sends'); c.commit(); c.close()
+        c = sqlite3.connect(td.EVENTS_DB); c.execute('DELETE FROM ao_sends'); c.commit()
+        check('resend: no burst — held while the last 15 minutes are near the limit',
+              not td._ao_send_has_room(c, time.time(), td.AO_BURST_SPANS + 1)
+              and td._ao_send_has_room(c, time.time(), 30))
+        c.execute('INSERT INTO ao_sends VALUES (?, ?)', (time.time() - 60, td.AO_BURST_SPANS - 20))
+        c.commit()
+        check('resend: a recent send counts against the burst window', not td._ao_send_has_room(c, time.time(), 30))
+        c.execute('DELETE FROM ao_sends'); c.commit(); c.close()
         td._ao_resend_tick(now=later + 300)
         c = sqlite3.connect(td.EVENTS_DB)
         url = c.execute('SELECT galileo_trace_url FROM eval_results WHERE id=1').fetchone()[0]

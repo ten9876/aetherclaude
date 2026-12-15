@@ -1299,13 +1299,17 @@ def _ao_forward_child():
 # its spans are searchable. A run with under AO_MIN_KEPT of its spans whole is
 # deleted and sent again after AO_RESEND_WAIT, at most AO_RESEND_MAX times.
 # Live runs go out at once; resends (and runs queued with --ao-requeue) wait
-# until the spans sent in the last hour leave room under AO_HOURLY_SPAN_BUDGET.
+# until the spans sent in the last hour leave room under AO_HOURLY_SPAN_BUDGET
+# and those in the last AO_BURST_WINDOW under AO_BURST_SPANS (about what the
+# limit refills in that time), so they never go out in a burst.
 AO_VERIFY_DELAY = 180
 AO_INGEST_GRACE = 15 * 60
 AO_RESEND_WAIT = 20 * 60
 AO_RESEND_MAX = 3
 AO_MIN_KEPT = 0.9
 AO_HOURLY_SPAN_BUDGET = 200
+AO_BURST_WINDOW = 15 * 60
+AO_BURST_SPANS = 60
 _ao_ids_cache = {}
 
 
@@ -1366,8 +1370,13 @@ def _ao_note_send(spans, conn=None):
             conn.close()
 
 
-def _ao_spans_last_hour(conn, now):
-    return conn.execute('SELECT COALESCE(SUM(spans), 0) FROM ao_sends WHERE ts >= ?', (now - 3600,)).fetchone()[0]
+def _ao_spans_since(conn, since):
+    return conn.execute('SELECT COALESCE(SUM(spans), 0) FROM ao_sends WHERE ts >= ?', (since,)).fetchone()[0]
+
+
+def _ao_send_has_room(conn, now, spans):
+    return (_ao_spans_since(conn, now - 3600) + spans <= AO_HOURLY_SPAN_BUDGET
+            and _ao_spans_since(conn, now - AO_BURST_WINDOW) + spans <= AO_BURST_SPANS)
 
 
 def _ao_queue(conn, row_id, entry, trace_id, state, due, attempts=0, sent_at=None):
@@ -1406,7 +1415,7 @@ def _ao_resend_tick(now=None):
                 conn.commit()
             elif state == 'send' and not sent_one:
                 spans = _ao_run_spans(entry)
-                if _ao_spans_last_hour(conn, now) + spans > AO_HOURLY_SPAN_BUDGET:
+                if not _ao_send_has_room(conn, now, spans):
                     conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 300, row_id)); conn.commit()
                     continue
                 sent_one = True
