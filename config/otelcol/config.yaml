@@ -53,6 +53,14 @@ processors:
       - {key: user.account_uuid, action: delete}
       - {key: user.id, action: delete}
       - {key: organization.id, action: delete}
+  # Splunk counts spans with GenAI attributes against the org's AI-span
+  # allowance, which Agent Observability's forwarded runs need; past it their
+  # text is dropped. The spans passing through here (Claude Code, DefenseClaw,
+  # the orchestrator) stay in APM without those attributes. Agent
+  # Observability's own forwards don't pass through this collector.
+  attributes/drop_genai:
+    actions:
+      - {pattern: '^gen_ai\.', action: delete}
   resource/drop_identity:
     attributes:
       - {key: user.email, action: delete}
@@ -86,5 +94,5 @@ service:
     traces:
       receivers: [otlp]
       processors: [memory_limiter, resource_detection, resource/environment,
-                   attributes/drop_identity, resource/drop_identity, batch]
+                   attributes/drop_identity, attributes/drop_genai, resource/drop_identity, batch]
       exporters: [otlp_http/splunk]
