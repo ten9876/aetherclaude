@@ -264,6 +264,26 @@ DETECTORS = [
              'DefenseClaw hook latency high', 'Minor',
              'DefenseClaw hook checks have taken over 1 s for 10 minutes; every agent tool call waits on them '
              '(normally about 25-50 ms on average, 240 ms at worst).'),
+    # APM (Splunk APM computes service.request for the server spans the
+    # orchestrator, the GitHub MCP server and the dashboard emit).
+    detector('AetherClaude: agent runs failing',
+             "A = histogram('service.request', filter=filter('sf_service', 'aetherclaude-orchestrator') "
+             "and filter('sf_error', 'true')).count().publish(label='A', enable=False)\n"
+             "detect(when(A > 0), off=when(A < 1, lasting='30m')).publish('Agent run failed')",
+             'Agent run failed', 'Major',
+             'An orchestrator run ended in an error (non-zero exit). The trace shows which skill or step failed.'),
+    detector('AetherClaude: GitHub MCP tool errors',
+             "A = histogram('service.request', filter=filter('sf_service', 'aetherclaude-github-mcp') "
+             "and filter('sf_error', 'true')).count().publish(label='A', enable=False)\n"
+             "detect(when(A > 0), off=when(A < 1, lasting='30m')).publish('GitHub MCP tool error')",
+             'GitHub MCP tool error', 'Minor',
+             'An MCP tool call failed against GitHub (API or proxy error). Rate limits and content blocks are not errors.'),
+    detector('AetherClaude: dashboard errors',
+             "A = histogram('service.request', filter=filter('sf_service', 'aetherclaude-dashboard') "
+             "and filter('sf_error', 'true')).count().publish(label='A', enable=False)\n"
+             "detect(when(A > 0), off=when(A < 1, lasting='30m')).publish('Dashboard request error')",
+             'Dashboard request error', 'Minor',
+             'The orchestrator dashboard answered a request with a 5xx or raised an exception.'),
     detector('AetherClaude: DefenseClaw gateway silent',
              _NOT_REPORTING
              + "not_reporting.detector(stream=data('defenseclaw.process.uptime_seconds').max(), "
