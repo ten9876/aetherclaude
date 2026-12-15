@@ -220,6 +220,14 @@ def main():
           'tool_error_rate' not in old_run['_evals'] and new_run['_evals'].get('tool_error_rate') == 1.0
           and new_run['_t'] is not None, str((old_run['_evals'], new_run['_evals'])))
 
+    gone = {'state': 'degraded', 'last_error': 'admission scanning is off for one or more connector roots; the gateway log names each root',
+            'details': {'admission_scanning_off': ['claudecode'], 'watch_roots_unavailable': 2}}
+    check('watcher degraded only by deleted watch folders is recognised',
+          td._dc_watcher_only_missing_roots(gone)
+          and not td._dc_watcher_only_missing_roots(dict(gone, last_error='fsnotify: too many open files'))
+          and not td._dc_watcher_only_missing_roots(dict(gone, details={'watch_roots_unavailable': 0}))
+          and not td._dc_watcher_only_missing_roots({'state': 'running'}))
+
     rt = td._route_template
     check('route template: ids and query strings stripped',
           rt('/api/agent-walk/1f2e3d4c?trace=abc') == '/api/agent-walk/{id}'

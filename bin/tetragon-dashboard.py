@@ -1908,6 +1908,8 @@ def compute_posture():
         st('r6', 'red', f"code graph not refreshing: {cg.get('reason')}")
     elif threats > 0 or skill_bad:
         st('r6', 'red', f'{threats} MCP threat(s)' if threats else 'skill scanner findings')
+    elif dc.get('status') == 'degraded':
+        st('r6', 'yellow', f"DefenseClaw {dc.get('reason')}")
     elif w['guard_blocks_24h'] > 0 or rs.get('r6_findings_24h', 0) > 0:
         st('r6', 'yellow', f"{w['guard_blocks_24h']} guard block(s) 24h, "
                            f"{rs.get('r6_findings_24h', 0)} finding(s) 24h")
@@ -3482,6 +3484,16 @@ def _launchd_job(job):
             info[key] = m.group(1).strip()
     return info
 
+def _dc_watcher_only_missing_roots(watcher):
+    """True when the watcher is degraded only because some folders it watches
+    no longer exist. Each implement run's worktree is registered as a skills
+    root and deleted when the run ends; the watcher keeps working."""
+    d = watcher.get('details') or {}
+    return (watcher.get('state') == 'degraded'
+            and int(d.get('watch_roots_unavailable') or 0) > 0
+            and 'admission scanning is off' in str(watcher.get('last_error') or ''))
+
+
 def _dc_gateway_problem(prev_runs):
     """(reason or None, launchd info) for one check."""
     info = {}
@@ -3503,6 +3515,8 @@ def _dc_gateway_problem(prev_runs):
         return f'/health unreachable ({str(_e)[:60]})', info
     bad = [f"{k}={(h.get(k) or {}).get('state', 'missing')}" for k in DC_GATEWAY_SUBSYSTEMS
            if (h.get(k) or {}).get('state') != 'running']
+    if bad == ['watcher=degraded'] and _dc_watcher_only_missing_roots(h.get('watcher') or {}):
+        return None, dict(info, degraded='watcher: watch folders gone (deleted worktrees)')
     if bad:
         return 'subsystem(s) not running: ' + ', '.join(bad), info
     retention = ((h.get('telemetry') or {}).get('details') or {}).get('retention_state')
@@ -3520,7 +3534,8 @@ def dc_gateway_watch():
             now = time.time()
             bad_since = (bad_since or now) if reason else None
             down = bool(reason) and now - bad_since >= DC_GATEWAY_GRACE
-            ring_stats['dc_gateway'] = {'status': 'down' if down else 'ok', 'reason': reason if down else None,
+            ring_stats['dc_gateway'] = {'status': 'down' if down else ('degraded' if info.get('degraded') else 'ok'),
+                                        'reason': reason if down else info.get('degraded'),
                                         'checked_at': now_utc_iso(), 'launchd_runs': info.get('runs'),
                                         'last_exit': info.get('last_exit')}
             if down and (reason.split(' (')[0] != (alerted['reason'] or '').split(' (')[0]
