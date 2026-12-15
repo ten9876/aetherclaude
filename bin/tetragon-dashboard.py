@@ -8040,29 +8040,35 @@ const el=document.getElementById('evq-live'); if(!el)return;
 const q=(s.quality||[]),g=(s.guardrail||[]);
 if(!q.length&&!g.length){el.innerHTML=`<div style="font-size:12px;color:#8598b4">Live scoring is enabled on <span style="color:#c4d4e8">agent-runs</span> — no runs scored yet. Fills in as new agent runs come in.</div>`;return;}
 const wl=s.window_label||'24h',bl=s.baseline_label||'14d';
-// Each row: rolling-window bar + value, with the baseline as a faded annotation.
-// A metric with no data in the rolling window shows '—' but still carries its baseline.
-const row=(m,goodHi)=>{
-if(m.better)goodHi=(m.better!=='low');
+// Rendered like the per-flow scorecard below: one finding card per group,
+// the group's score as its badge (higher is better: lower-is-better rows count
+// as 100 minus their value), then a labelled bar per evaluator. A row's tooltip
+// carries its counts and the baseline; a row with nothing scored in the
+// rolling window shows its baseline bar, faded, and '—'.
+const goodPct=m=>{const v=(m.pct==null?m.base_pct:m.pct);return v==null?null:(m.better==='low'?100-v:v);};
+const row=m=>{
+const goodHi=(m.better!=='low');
 const cur=(m.pct==null?m.base_pct:m.pct);
 const col=cur==null?'var(--bg-3)':(goodHi?(cur>=80?'var(--good)':(cur>=50?'var(--warn)':'var(--crit)')):(cur<=20?'var(--good)':(cur<=50?'var(--warn)':'var(--crit)')));
 const fade=m.pct==null?'opacity:.4':'';
-const bar=`<span style="flex:1;max-width:200px;height:6px;background:var(--bg-3);border-radius:3px;overflow:hidden;display:inline-block;${fade}"><span style="display:block;height:100%;width:${cur==null?0:cur}%;background:${col};border-radius:3px"></span></span>`;
-const val=m.pct==null?'&mdash;':`${m.pct}%`;
-const base=m.base_pct==null?'':`<span style="font-size:10px;color:#5f708a;width:58px;text-align:right">${bl} ${m.base_pct}%</span>`;
-const unit=m.level==='session'?'issue/PR':'run';const tip=`${m.n||0} ${unit}${m.n===1?'':'s'} scored in ${wl}, ${m.base_n||0} in ${bl} · ${m.better==='low'?'lower':'higher'} is better`;
-return `<div title="${esc(tip)}" style="display:flex;align-items:center;gap:8px;margin-top:6px"><span style="width:160px;font-size:11px;color:#c4d4e8">${esc(m.label)}${m.level==='session'?' <span style="color:#5f708a">(per issue)</span>':''}</span>${bar}<span style="font-size:11px;color:#c4d4e8;width:32px;text-align:right">${val}</span>${base}</div>`;
+const unit=m.level==='session'?'issue/PR':'run';
+const tip=`${m.n||0} ${unit}${m.n===1?'':'s'} scored in ${wl}${m.base_pct==null?'':` · ${bl}: ${m.base_pct}% over ${m.base_n||0}`} · ${goodHi?'higher':'lower'} is better`;
+return `<div title="${esc(tip)}" style="display:flex;align-items:center;gap:8px;margin-top:6px">`+
+`<span style="width:170px;font-size:11px;color:#c4d4e8">${esc(m.label)}${m.level==='session'?' <span style="color:#5f708a">(per issue)</span>':''}</span>`+
+`<span style="flex:1;max-width:220px;height:6px;background:var(--bg-3);border-radius:3px;overflow:hidden;display:inline-block;${fade}"><span style="display:block;height:100%;width:${cur==null?0:cur}%;background:${col};border-radius:3px"></span></span>`+
+`<span style="font-size:11px;color:#c4d4e8;width:36px;text-align:right">${m.pct==null?'&mdash;':m.pct+'%'}</span></div>`;
 };
-let lh=`<div style="font-size:12px;font-weight:600;color:#8598b4;letter-spacing:.3px;margin-bottom:2px">LIVE EVALUATORS &middot; Agent Observability &middot; agent-runs</div>`;
-lh+=`<div style="font-size:11px;color:#5f708a;margin-bottom:8px">Rolling ${esc(wl)} &middot; ${s.requests?`${s.requests} run${s.requests===1?'':'s'} scored`:'no runs in the last '+esc(wl)}${s.baseline_requests?` &middot; ${esc(bl)} baseline (${s.baseline_requests} run${s.baseline_requests===1?'':'s'})`:''}</div>`;
-if(q.length){
-lh+=`<div style="font-size:11px;color:#5f708a;margin:2px 0 4px">Quality &middot; Claude Haiku judges &middot; higher is better (tool errors: lower)</div>`;
-for(const m of q)lh+=row(m,true);
-}
-if(g.length){
-lh+=`<div style="font-size:11px;color:#5f708a;margin:10px 0 4px">Security guardrails &middot; Splunk-hosted models &middot; share of runs flagged, lower is safer</div>`;
-for(const m of g)lh+=row(m,false);
-}
+const card=(title,ms)=>{
+const ps=ms.map(goodPct).filter(p=>p!=null);
+const mean=ps.length?Math.round(ps.reduce((a,b)=>a+b,0)/ps.length):null;
+const sev=mean==null?'SAFE':(mean>=80?'SAFE':(mean>=50?'MEDIUM':'HIGH'));
+let c=`<div class="modal-finding ${sev}" style="margin-bottom:8px"><span class="sev ${sev}" title="group score, higher is better">${mean==null?'&mdash;':mean+'%'}</span> <span class="tool-name">${title}</span>`;
+for(const m of ms)c+=row(m);
+return c+`</div>`;
+};
+let lh=`<div style="font-size:12px;font-weight:600;color:#8598b4;letter-spacing:.3px;margin-bottom:6px">LIVE SCORING &middot; Agent Observability &middot; rolling ${esc(wl)}${s.requests?` &middot; ${s.requests} run${s.requests===1?'':'s'}`:''}</div>`;
+if(q.length)lh+=card('Quality &middot; Claude Haiku judges',q);
+if(g.length)lh+=card('Guardrails &middot; share of runs flagged',g);
 lh+=`<div class="detail" style="margin-top:8px;color:#5f708a">${q.length+g.length} evaluators, scored as each run lands; action completion and efficiency judge the whole issue/PR &middot; rolling ${esc(wl)} vs ${esc(bl)} baseline${s.console?` &middot; <a href="${s.console}" target="_blank" style="color:#5de3ff;text-decoration:none">authoritative view in Galileo &#x2197;</a>`:''}</div>`;
 el.innerHTML=lh;
 }).catch(()=>{const el=document.getElementById('evq-live');if(el)el.innerHTML='';});
