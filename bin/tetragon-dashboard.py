@@ -872,6 +872,19 @@ AO_STREAM_URL = os.environ.get(
 def _ao_enabled():
     return bool(os.environ.get('SPLUNK_AO_O11Y_TOKEN'))
 
+
+def _ao_trace_url(stream_url, session_id, trace_id):
+    """Console link for one forwarded run: the trace inside its session when
+    both ids are known, else the stream page."""
+    if not stream_url:
+        return f'{GALILEO_CONSOLE}/'
+    if not trace_id:
+        return stream_url
+    if session_id and '/agent-streams/' in stream_url:
+        return (f"{stream_url.rstrip('/')}/sessions/{session_id}"
+                f"?traceId={trace_id}&tableLevel=traces&tabView=conversation")
+    return f'{stream_url}?traceId={trace_id}'
+
 def _parse_claude_trace(path, max_chars=4000, max_spans=60):
     """Parse a Claude Code session transcript into an ordered agent trace.
     Returns {input, output, spans, in_tokens, out_tokens} where spans is an
@@ -1194,6 +1207,7 @@ def galileo_forward(entry):
         # Group every run for this issue/PR into one Galileo session (created on
         # the first run for #ref, reused thereafter) so the whole lifecycle —
         # triage -> implement -> review — is one session in Galileo.
+        session_id = None
         if str(ref).strip():
             try:
                 sc = sqlite3.connect(EVENTS_DB, timeout=10)
@@ -1201,12 +1215,14 @@ def galileo_forward(entry):
                                   (str(ref),)).fetchone()
                 if srow and srow[0]:
                     logger.set_session(srow[0])
+                    session_id = srow[0]
                 else:
                     sid = logger.start_session(name=f'issue-{ref}', external_id=str(ref),
                                                metadata={'issue': str(ref)})
                     sc.execute('INSERT OR REPLACE INTO galileo_sessions (ref, session_id) VALUES (?,?)',
                                (str(ref), sid))
                     sc.commit()
+                    session_id = sid
                 sc.close()
             except Exception as _se:
                 print(f'galileo session: {_se}', file=sys.stderr)
@@ -1229,14 +1245,11 @@ def galileo_forward(entry):
         logger.conclude(output=(t['output'] or f'[{status}]'))
         logger.flush()
         # Deep-link straight to THIS trace. start_trace() returns a LoggedTrace
-        # whose client-generated .id is the trace UUID Galileo stores, so
-        # ?traceId=<id> selects it in the log-stream view (falls back to the
-        # log-stream landing if the id/base is unavailable).
-        base = _galileo_console_url()
-        tid = getattr(logged_trace, 'id', None)
-        if base and tid:
-            return f'{base}?traceId={tid}'
-        return base or f'{GALILEO_CONSOLE}/'
+        # whose client-generated .id is the trace UUID Agent Observability
+        # stores; the console opens it inside its session with
+        # .../sessions/<session>?traceId=<id>&tableLevel=traces (falls back to
+        # the stream page if the ids or the base are unavailable).
+        return _ao_trace_url(_galileo_console_url(), session_id, getattr(logged_trace, 'id', None))
     except Exception as e:
         print(f'galileo_forward: log failed ({e})', file=sys.stderr)
         return None

@@ -6,7 +6,9 @@ Exits non-zero on any failure with a one-line summary per case.
 The invariants under test: one export carries the posture score, each ring's
 health (100/60/0 by status), every numeric ring counter it lists, and the last
 24 hours' blast-radius and Antares verdict counts from the action log, as
-OTLP gauges; non-numeric counters are left out.
+OTLP gauges; non-numeric counters are left out. Agent Observability links open
+the forwarded trace inside its session, and the Splunk dashboard spec lays out
+cleanly and charts only metrics the dashboard exports.
 """
 import importlib.util
 import os
@@ -74,6 +76,26 @@ def main():
           and g.get(('aetherclaude.blast_radius.prs_24h', (('state', 'below'),))) == 2, str(
               {k: v for k, v in g.items() if k[0].startswith('aetherclaude.blast')}))
     check('Antares verdict counts', g.get(('aetherclaude.antares.runs_24h', (('state', 'localized'),))) == 1)
+
+    stream = td.AO_STREAM_URL.format(console='https://c', project_id='P', stream_id='S')
+    check('AO link: trace inside its session',
+          td._ao_trace_url(stream, 'SESS', 'T') ==
+          'https://c/#/agent-obs/project/P/agent-streams/S/sessions/SESS?traceId=T&tableLevel=traces&tabView=conversation',
+          td._ao_trace_url(stream, 'SESS', 'T'))
+    check('AO link: no session -> stream page with the trace', td._ao_trace_url(stream, None, 'T') == stream + '?traceId=T')
+    check('AO link: no trace id -> stream page', td._ao_trace_url(stream, 'SESS', None) == stream)
+
+    od = importlib.util.spec_from_file_location('o11y_dashboard', os.path.join(HERE, '..', 'bin', 'o11y-dashboard.py'))
+    o11y = importlib.util.module_from_spec(od)
+    od.loader.exec_module(o11y)
+    plan = o11y.layout()
+    check('O11y dashboard: every row fills 12 columns, names unique', len(plan) == sum(len(c) for _, c in o11y.ROWS))
+    exported = {f'aetherclaude.{k}' for k in td._OTEL_RING_COUNTERS} | {
+        'aetherclaude.posture.score', 'aetherclaude.ring.health', 'aetherclaude.agent_running',
+        'aetherclaude.blast_radius.prs_24h', 'aetherclaude.antares.runs_24h'}
+    import re
+    charted = {m for spec, *_ in plan for m in re.findall(r"data\('(aetherclaude\.[a-z0-9_.]+)'", spec['programText'])}
+    check('O11y dashboard charts only metrics the dashboard exports', charted <= exported, str(charted - exported))
 
     if _FAILED:
         print(f"\n{len(_FAILED)} failure(s): {', '.join(_FAILED)}")

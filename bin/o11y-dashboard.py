@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""o11y-dashboard.py — build or update the AetherClaude dashboard in Splunk
+Observability Cloud from the chart specs below.
+
+Runs on an operator machine with an API-scope access token, never on the
+agent host. Idempotent: the dashboard group, the dashboard and each chart are
+found by name and updated in place; charts dropped from the spec are deleted.
+
+  o11y-dashboard.py                      # create or update
+  o11y-dashboard.py --dry-run            # print the layout only
+  o11y-dashboard.py --validate           # run every chart program for the last hour
+
+Env / flags: --token-file (default ~/.config/splunk-o11y/api-token), --realm
+(default: ~/.config/splunk-o11y/realm, else us1).
+
+Metric sources: the dashboard's OTLP export (aetherclaude.*, every 60 s; see
+otel_metrics_snapshot in tetragon-dashboard.py), DefenseClaw (defenseclaw.*)
+and the collector's host metrics, all through the local OpenTelemetry Collector.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+GROUP = 'AetherClaude'
+DASHBOARD = 'AetherClaude overview'
+DESCRIPTION = ('Posture, agent activity and the security rings of the AetherClaude '
+               'agent host. Built by bin/o11y-dashboard.py; edits made in the UI are '
+               'overwritten on the next run.')
+
+H = 3_600_000
+DAY = 24 * H
+WEEK = 7 * DAY
+
+RED, YELLOW, GREEN = 16, 18, 20
+RINGS = ('r1 firewall (pf), r2 egress proxy, r3 OS telemetry, r4 sandbox, r5 tool deny '
+         'list, r6 scanners, r7 MCP server, r8 validation, r9 human review')
+
+
+def _labels(*names):
+    return [{'label': lab, 'displayName': name} for lab, name in names]
+
+
+def single(name, program, labels, scale=None, desc='', time_range=15 * 60_000, suffix=None):
+    opts = {'type': 'SingleValue', 'secondaryVisualization': 'Sparkline',
+            'maximumPrecision': 3, 'time': {'type': 'relative', 'range': time_range},
+            'publishLabelOptions': _labels(*labels),
+            'noDataOptions': {'noDataMessage': 'No data in the last few minutes.'}}
+    if suffix:
+        for p in opts['publishLabelOptions']:
+            p['valueSuffix'] = suffix
+    if scale:
+        opts['colorBy'] = 'Scale'
+        opts['colorScale2'] = scale
+    else:
+        opts['colorBy'] = 'Dimension'
+    return {'name': name, 'description': desc, 'programText': program, 'options': opts}
+
+
+def series(name, program, labels, desc='', plot='LineChart', time_range=DAY, stacked=False,
+           legend_dim=None):
+    opts = {'type': 'TimeSeriesChart', 'defaultPlotType': plot, 'stacked': stacked,
+            'colorBy': 'Dimension' if legend_dim else 'Metric',
+            'time': {'type': 'relative', 'range': time_range},
+            'publishLabelOptions': _labels(*labels),
+            'noDataOptions': {'noDataMessage': 'No data in this window.'}}
+    if legend_dim:
+        opts['onChartLegendOptions'] = {'showLegend': True, 'dimensionInLegend': legend_dim}
+    return {'name': name, 'description': desc, 'programText': program, 'options': opts}
+
+
+def listing(name, program, labels, scale=None, desc='', sort_by='-value', show=()):
+    opts = {'type': 'List', 'sortBy': sort_by, 'maximumPrecision': 3,
+            'secondaryVisualization': 'None', 'time': {'type': 'relative', 'range': 15 * 60_000},
+            'publishLabelOptions': _labels(*labels),
+            'legendOptions': {'fields': [{'property': p, 'enabled': True} for p in show] + [
+                {'property': p, 'enabled': False} for p in ('sf_originatingMetric', 'sf_metric')]}}
+    if scale:
+        opts['colorBy'] = 'Scale'
+        opts['colorScale2'] = scale
+    else:
+        opts['colorBy'] = 'Dimension'
+    return {'name': name, 'description': desc, 'programText': program, 'options': opts}
+
+
+def per_hour(metric, label):
+    """Hourly increase of a cumulative gauge that resets (log rotation, restart):
+    deltas below zero are the resets and are dropped."""
+    return f"{label} = data('{metric}').delta().above(0, inclusive=True).sum(over='1h').publish(label='{label}')"
+
+
+# Rows of (chart, width); widths sum to 12. Height per row in grid units.
+ROWS = [
+    (1, [
+        (single('Posture score',
+                "A = data('aetherclaude.posture.score').publish(label='A')",
+                [('A', 'Posture')],
+                scale=[{'gte': 90, 'paletteIndex': GREEN}, {'gte': 70, 'lt': 90, 'paletteIndex': YELLOW},
+                       {'lt': 70, 'paletteIndex': RED}],
+                desc='Weighted mean of the nine ring scores (green 100, yellow 60, red 0).'), 3),
+        (single('Proxy denials (24 h)',
+                "A = data('aetherclaude.r2_denied').publish(label='A')",
+                [('A', 'Denied requests')],
+                scale=[{'lte': 0, 'paletteIndex': GREEN}, {'gt': 0, 'lte': 10, 'paletteIndex': YELLOW},
+                       {'gt': 10, 'paletteIndex': RED}],
+                desc='Requests the egress proxy refused in the last 24 hours (same bands as ring r2).'), 3),
+        (single('Agent security findings (24 h)',
+                "A = data('aetherclaude.r6_findings_24h').publish(label='A')",
+                [('A', 'Findings')],
+                scale=[{'lte': 0, 'paletteIndex': GREEN}, {'gt': 0, 'paletteIndex': YELLOW}],
+                desc='Scanner findings on agent output in the last 24 hours.'), 3),
+        (single('DefenseClaw gateway uptime',
+                "A = data('defenseclaw.process.uptime_seconds').max().scale(1/3600).publish(label='A')",
+                [('A', 'Uptime')], suffix=' h',
+                desc='Hours since the gateway last started. A drop to zero is a restart; no data means it is down.'), 3),
+    ]),
+    (2, [
+        (listing('Ring health',
+                 "A = data('aetherclaude.ring.health').max(by=['ring']).publish(label='A')",
+                 [('A', 'Health')], sort_by='+ring', show=('ring',),
+                 scale=[{'gte': 100, 'paletteIndex': GREEN}, {'gte': 60, 'lt': 100, 'paletteIndex': YELLOW},
+                        {'lt': 60, 'paletteIndex': RED}],
+                 desc=f'100 green, 60 yellow, 0 red. {RINGS}.'), 4),
+        (series('Posture score (7 days)',
+                "A = data('aetherclaude.posture.score').publish(label='A')",
+                [('A', 'Posture')], time_range=WEEK), 8),
+    ]),
+    (2, [
+        (series('Firewall and egress proxy',
+                per_hour('aetherclaude.r1_packets_blocked', 'A') + "\n"
+                + "B = data('aetherclaude.r2_denied').publish(label='B')\n"
+                + per_hour('aetherclaude.r2_allowed', 'C'),
+                [('A', 'pf blocks per hour'), ('B', 'Proxy denials, rolling 24 h'),
+                 ('C', 'Proxy requests allowed per hour')],
+                desc='pf counts packets the agent user may not send; the proxy counts refused domains.'), 6),
+        (series('Agent activity',
+                "A = data('aetherclaude.agent_running').publish(label='A')",
+                [('A', 'Agent running (0/1)')], plot='AreaChart'), 6),
+    ]),
+    (2, [
+        (series('PR blast radius (24 h)',
+                "A = data('aetherclaude.blast_radius.prs_24h').sum(by=['state']).publish(label='A')",
+                [('A', 'PRs')], plot='AreaChart', stacked=True, legend_dim='state', time_range=WEEK,
+                desc='PR reviews in the last 24 hours by blast-radius state (above = over the p75 threshold).'), 4),
+        (series('Antares verdicts (24 h)',
+                "A = data('aetherclaude.antares.runs_24h', filter=not filter('state', 'detect'))"
+                ".sum(by=['state']).publish(label='A')",
+                [('A', 'Runs')], plot='AreaChart', stacked=True, legend_dim='state', time_range=WEEK,
+                desc='PR detector runs in the last 24 hours by verdict.'), 4),
+        (series('Validation runs per hour',
+                per_hour('aetherclaude.r8_validation_passed', 'A') + "\n"
+                + per_hour('aetherclaude.r8_validation_failed', 'B'),
+                [('A', 'Passed'), ('B', 'Failed')], plot='ColumnChart', time_range=WEEK), 4),
+    ]),
+    (2, [
+        (series('Security findings (24 h)',
+                "A = data('aetherclaude.r6_findings_24h').publish(label='A')\n"
+                "B = data('aetherclaude.r6_pr_findings_24h').publish(label='B')",
+                [('A', 'Agent output'), ('B', 'Pull requests')], time_range=WEEK), 6),
+        (series('Scanner threat counts',
+                "A = data('aetherclaude.r6_prompt_threats').publish(label='A')\n"
+                "B = data('aetherclaude.r6_mcp_threats').publish(label='B')\n"
+                "C = data('aetherclaude.r6_skill_findings').publish(label='C')\n"
+                "D = data('aetherclaude.r6_aibom_vulns').publish(label='D')",
+                [('A', 'Prompt threats'), ('B', 'MCP tools flagged'), ('C', 'Skill findings'),
+                 ('D', 'AI BOM vulnerabilities')], time_range=WEEK), 6),
+    ]),
+    (2, [
+        (series('MCP server operations per hour',
+                per_hour('aetherclaude.r7_mcp_ops', 'A') + "\n"
+                + per_hour('aetherclaude.r7_blocked', 'B') + "\n"
+                + per_hour('aetherclaude.r7_rate_limited', 'C'),
+                [('A', 'Operations'), ('B', 'Blocked'), ('C', 'Rate limited')], plot='ColumnChart'), 6),
+        (series('DefenseClaw hook events per hour',
+                "A = data('defenseclaw.connector.hook.outcome')"
+                ".sum(by=['defenseclaw.metric.event_type', 'defenseclaw.metric.action'])"
+                ".sum(over='1h').publish(label='A')",
+                [('A', 'Events')], legend_dim='defenseclaw.metric.event_type'), 6),
+    ]),
+    (2, [
+        (series('Agent tool calls per hour (DefenseClaw)',
+                "A = data('defenseclaw.tool.calls').sum(by=['gen_ai.tool.name']).sum(over='1h').publish(label='A')",
+                [('A', 'Calls')], legend_dim='gen_ai.tool.name'), 6),
+        (series('DefenseClaw admission decisions per hour',
+                "A = data('defenseclaw.admission.decisions')"
+                ".sum(by=['defenseclaw.metric.decision', 'defenseclaw.metric.target_type'])"
+                ".sum(over='1h').publish(label='A')",
+                [('A', 'Decisions')], plot='ColumnChart', legend_dim='defenseclaw.metric.decision'), 6),
+    ]),
+    (2, [
+        (series('Agent host: CPU, memory, disk',
+                "A = data('cpu.utilization').mean().publish(label='A')\n"
+                "B = data('memory.utilization').mean().publish(label='B')\n"
+                "C = data('disk.summary_utilization').max().publish(label='C')",
+                [('A', 'CPU %'), ('B', 'Memory %'), ('C', 'Disk %')]), 12),
+    ]),
+]
+
+
+def layout():
+    """[(chart_spec, row, column, width, height)] — checks each row fills 12 columns."""
+    out, row = [], 0
+    for height, charts in ROWS:
+        col = 0
+        for spec, width in charts:
+            out.append((spec, row, col, width, height))
+            col += width
+        if col != 12:
+            raise ValueError(f'row {row} is {col} columns wide, not 12')
+        row += height
+    names = [s['name'] for s, *_ in out]
+    if len(names) != len(set(names)):
+        raise ValueError('chart names must be unique (they are the update key)')
+    return out
+
+
+class Api:
+    def __init__(self, realm, token):
+        self.base = f'https://api.{realm}.observability.splunkcloud.com'
+        self.stream = f'https://stream.{realm}.observability.splunkcloud.com'
+        self._token = token
+
+    def call(self, method, path, body=None, query=None):
+        url = self.base + path + ('?' + urllib.parse.urlencode(query) if query else '')
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            'X-SF-Token': self._token, 'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors='replace')[:500]
+            raise SystemExit(f'{method} {path}: HTTP {e.code} {detail}')
+        return json.loads(raw) if raw else None
+
+    def execute(self, program, start_ms, stop_ms):
+        """Run a SignalFlow program once; returns (n data messages, error text)."""
+        q = urllib.parse.urlencode({'start': start_ms, 'stop': stop_ms, 'immediate': 'true'})
+        req = urllib.request.Request(f'{self.stream}/v2/signalflow/execute?{q}', data=program.encode(),
+                                     method='POST', headers={'X-SF-Token': self._token,
+                                                             'Content-Type': 'text/plain'})
+        n, errors, event = 0, [], None
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                for line in r:
+                    line = line.decode(errors='replace').rstrip('\n')
+                    if line.startswith('event:'):
+                        event = line.split(':', 1)[1].strip()
+                        n += event == 'data'
+                    elif line.startswith('data:') and event in ('error', 'control-message'):
+                        if '"errors"' in line or '"ABORT' in line or event == 'error':
+                            errors.append(line[5:].strip()[:300])
+        except urllib.error.HTTPError as e:
+            errors.append(f'HTTP {e.code} {e.read().decode(errors="replace")[:300]}')
+        return n, '; '.join(errors)
+
+
+def find_group(api):
+    res = api.call('GET', '/v2/dashboardgroup', query={'name': GROUP, 'limit': 50})
+    for g in (res or {}).get('results', []):
+        if g.get('name') == GROUP:
+            return g
+    return None
+
+
+def ensure_dashboard(api):
+    group = find_group(api)
+    if group is None:
+        group = api.call('POST', '/v2/dashboardgroup', {
+            'name': GROUP, 'description': 'AetherClaude agent host and its security controls.'})
+        print(f'created dashboard group {GROUP} ({group["id"]})')
+    dashboards = [api.call('GET', f'/v2/dashboard/{d}') for d in group.get('dashboards', [])]
+    for d in dashboards:
+        if d.get('name') == DASHBOARD:
+            return d
+    # A new group comes with one empty default dashboard: take it over.
+    for d in dashboards:
+        if not d.get('charts'):
+            return d
+    return api.call('POST', '/v2/dashboard', {'name': DASHBOARD, 'groupId': group['id'], 'charts': []})
+
+
+def apply(api):
+    plan = layout()
+    dash = ensure_dashboard(api)
+    existing = {}
+    for c in dash.get('charts') or []:
+        chart = api.call('GET', f'/v2/chart/{c["chartId"]}')
+        existing.setdefault(chart.get('name'), chart['id'])
+    placed = []
+    for spec, row, col, width, height in plan:
+        cid = existing.pop(spec['name'], None)
+        if cid:
+            api.call('PUT', f'/v2/chart/{cid}', spec)
+            verb = 'updated'
+        else:
+            cid = api.call('POST', '/v2/chart', spec)['id']
+            verb = 'created'
+        print(f'  {verb:7} {spec["name"]}')
+        placed.append({'chartId': cid, 'row': row, 'column': col, 'width': width, 'height': height})
+    dash.update({'name': DASHBOARD, 'description': DESCRIPTION, 'charts': placed})
+    dash = api.call('PUT', f'/v2/dashboard/{dash["id"]}', dash)
+    for name, cid in existing.items():
+        api.call('DELETE', f'/v2/chart/{cid}')
+        print(f'  deleted {name}')
+    print(f'dashboard {DASHBOARD}: {len(placed)} charts, id {dash["id"]}')
+    print(f'https://app.{api.base.split(".")[1]}.observability.splunkcloud.com/#/dashboard/{dash["id"]}')
+
+
+def validate(api):
+    now = int(time.time() * 1000)
+    bad = 0
+    for spec, *_ in layout():
+        n, err = api.execute(spec['programText'], now - H, now)
+        status = 'ERROR ' + err if err else (f'{n} data messages' if n else 'no data in the last hour')
+        bad += bool(err)
+        print(f'  {spec["name"]:45} {status}')
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--token-file', default=os.path.expanduser('~/.config/splunk-o11y/api-token'))
+    ap.add_argument('--realm')
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--validate', action='store_true')
+    a = ap.parse_args()
+    plan = layout()
+    if a.dry_run:
+        for spec, row, col, width, height in plan:
+            print(f'row {row:2} col {col:2} {width:2}x{height}  {spec["name"]}')
+        return 0
+    realm = a.realm
+    if not realm:
+        try:
+            realm = open(os.path.expanduser('~/.config/splunk-o11y/realm')).read().strip()
+        except OSError:
+            realm = 'us1'
+    with open(a.token_file) as f:
+        token = ''.join(f.read().split())
+    api = Api(realm, token)
+    if a.validate:
+        return 1 if validate(api) else 0
+    apply(api)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
