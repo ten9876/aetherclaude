@@ -1,0 +1,85 @@
+"""Unit tests for tetragon-dashboard.py's metrics export to the collector.
+
+Run: python3 tests/test_otel_metrics.py
+Exits non-zero on any failure with a one-line summary per case.
+
+The invariants under test: one export carries the posture score, each ring's
+health (100/60/0 by status), every numeric ring counter it lists, and the last
+24 hours' blast-radius and Antares verdict counts from the action log, as
+OTLP gauges; non-numeric counters are left out.
+"""
+import importlib.util
+import os
+import sqlite3
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('tetragon_dashboard',
+                                              os.path.join(HERE, '..', 'bin', 'tetragon-dashboard.py'))
+td = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(td)
+
+_FAILED = []
+
+
+def check(name, cond, detail=''):
+    print(f"  {'ok  ' if cond else 'FAIL'} {name}" + ('' if cond else f' — {detail}'))
+    if not cond:
+        _FAILED.append(name)
+
+
+def gauges(metrics):
+    out = {}
+    for m in metrics:
+        for dp in m['gauge']['dataPoints']:
+            attrs = tuple(sorted((a['key'], a['value']['stringValue']) for a in dp['attributes']))
+            out[(m['name'], attrs)] = dp['asDouble']
+    return out
+
+
+def main():
+    d = tempfile.mkdtemp()
+    td.ISSUE_ACTIONS_DB = os.path.join(d, 'issue-actions.db')
+    c = sqlite3.connect(td.ISSUE_ACTIONS_DB)
+    c.execute("CREATE TABLE issue_actions (id INTEGER PRIMARY KEY, issue_number INTEGER, action TEXT, "
+              "state TEXT, outcome TEXT, detail TEXT, run_id TEXT, "
+              "created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now')))")
+    rows = [('blast_radius', 'above', '0 hours'), ('blast_radius', 'below', '-1 hours'),
+            ('blast_radius', 'below', '-2 hours'), ('blast_radius', 'above', '-30 hours'),
+            ('detect', 'localized', '-3 hours'), ('triage', 'done', '-1 hours')]
+    for action, state, ago in rows:
+        c.execute("INSERT INTO issue_actions (issue_number, action, state, outcome, created_at) "
+                  "VALUES (1, ?, ?, 'success', strftime('%Y-%m-%dT%H:%M:%S', 'now', ?))", (action, state, ago))
+    c.commit(); c.close()
+
+    with td.lock:
+        td.ring_stats['posture'] = {'score': 87, 'rings': {'r1': {'status': 'green'}, 'r2': {'status': 'yellow'},
+                                                           'r3': {'status': 'red'}}}
+        td.ring_stats['r1_packets_blocked'] = 399
+        td.ring_stats['r6_findings_24h'] = 4
+        td.ring_stats['r9_prs_open'] = 'n/a'
+        td.ring_stats['agent_running'] = True
+    g = gauges(td.otel_metrics_snapshot(now_ns=1))
+    check('posture score', g.get(('aetherclaude.posture.score', ())) == 87, str(g.get(('aetherclaude.posture.score', ()))))
+    check('ring health by status', g.get(('aetherclaude.ring.health', (('ring', 'r1'), ('status', 'green')))) == 100
+          and g.get(('aetherclaude.ring.health', (('ring', 'r2'), ('status', 'yellow')))) == 60
+          and g.get(('aetherclaude.ring.health', (('ring', 'r3'), ('status', 'red')))) == 0)
+    check('numeric ring counters', g.get(('aetherclaude.r1_packets_blocked', ())) == 399
+          and g.get(('aetherclaude.r6_findings_24h', ())) == 4)
+    check('non-numeric counters are left out', ('aetherclaude.r9_prs_open', ()) not in g)
+    check('agent_running as 0/1', g.get(('aetherclaude.agent_running', ())) == 1)
+    check('blast radius counts cover the last 24h only',
+          g.get(('aetherclaude.blast_radius.prs_24h', (('state', 'above'),))) == 1
+          and g.get(('aetherclaude.blast_radius.prs_24h', (('state', 'below'),))) == 2, str(
+              {k: v for k, v in g.items() if k[0].startswith('aetherclaude.blast')}))
+    check('Antares verdict counts', g.get(('aetherclaude.antares.runs_24h', (('state', 'localized'),))) == 1)
+
+    if _FAILED:
+        print(f"\n{len(_FAILED)} failure(s): {', '.join(_FAILED)}")
+        sys.exit(1)
+    print('\nall passed')
+
+
+if __name__ == '__main__':
+    main()

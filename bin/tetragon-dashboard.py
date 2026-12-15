@@ -860,12 +860,13 @@ def init_db():
 AO_REALM = os.environ.get('SPLUNK_AO_REALM', 'us1')
 GALILEO_PROJECT = os.environ.get('SPLUNK_AO_PROJECT', 'aetherclaude')
 GALILEO_LOG_STREAM = os.environ.get('SPLUNK_AO_AGENT_STREAM', 'agent-runs')
-# Human-facing console base for links. SPLUNK_AO_STREAM_URL, when set, is a
-# template for the stream's page with {console}, {project_id} and
-# {stream_id}; without it links go to the console base.
+# Human-facing console links. SPLUNK_AO_STREAM_URL is a template for the
+# stream's page ({console}, {project_id}, {stream_id}); the default is the
+# Observability Cloud console's Agent Observability route.
 GALILEO_CONSOLE = os.environ.get(
     'SPLUNK_AO_CONSOLE_URL', f'https://app.{AO_REALM}.observability.splunkcloud.com').rstrip('/')
-AO_STREAM_URL = os.environ.get('SPLUNK_AO_STREAM_URL', '')
+AO_STREAM_URL = os.environ.get(
+    'SPLUNK_AO_STREAM_URL', '{console}/#/agent-obs/project/{project_id}/agent-streams/{stream_id}')
 
 
 def _ao_enabled():
@@ -3127,6 +3128,96 @@ def _mirror_request(path, method='GET', headers=None):
                                  headers={'User-Agent': 'AetherClaude-Dashboard', **(headers or {})})
     with opener.open(req, timeout=20) as r:
         return r.status, r.read().decode('utf-8', 'replace')
+
+# --- Dashboard metrics to the local OpenTelemetry Collector ---------------
+# Every OTEL_EXPORT_INTERVAL seconds, the posture score, each ring's health,
+# the numeric ring counters and 24h blast-radius / Antares verdict counts go
+# as OTLP/HTTP gauges to the collector on loopback (com.aetherclaude.otelcol),
+# which forwards them to Splunk Observability Cloud. Never through the proxy;
+# fail-open.
+OTEL_METRICS_URL = os.environ.get('AETHERCLAUDE_OTLP_METRICS_URL', 'http://127.0.0.1:4318/v1/metrics')
+OTEL_EXPORT_INTERVAL = 60
+_OTEL_RING_COUNTERS = (
+    'r1_packets_blocked', 'r2_allowed', 'r2_denied', 'r3_agent_procs', 'r3_es_events',
+    'r4_sandboxed_runs', 'r5_denied_tools', 'r6_findings', 'r6_findings_24h',
+    'r6_pr_findings_24h', 'r6_prompt_threats', 'r6_mcp_threats', 'r6_skill_findings',
+    'r6_blocked', 'r6_antares_candidates', 'r6_aibom_vulns', 'r7_blocked', 'r7_mcp_ops',
+    'r7_rate_limited', 'r8_validation_passed', 'r8_validation_failed', 'r9_prs_open',
+    'r9_prs_merged', 'r9_prs_rejected')
+_otel_last_error = ['']
+
+
+def _otel_gauge(name, value, now_ns, attrs=None):
+    return {'name': name, 'gauge': {'dataPoints': [{
+        'asDouble': float(value), 'timeUnixNano': str(now_ns),
+        'attributes': [{'key': k, 'value': {'stringValue': str(v)}} for k, v in (attrs or {}).items()]}]}}
+
+
+def _otel_action_counts(action, since_hours=24):
+    """{state: n} for one issue_actions action over the window."""
+    try:
+        c = sqlite3.connect(f'file:{ISSUE_ACTIONS_DB}?mode=ro', uri=True, timeout=5)
+        try:
+            return dict(c.execute(
+                "SELECT state, COUNT(*) FROM issue_actions WHERE action=? "
+                "AND created_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', ?) GROUP BY state",
+                (action, f'-{since_hours} hours')).fetchall())
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return {}
+
+
+def otel_metrics_snapshot(now_ns=None):
+    """The gauges one export carries (OTLP JSON metrics list)."""
+    now_ns = now_ns or time.time_ns()
+    with lock:
+        posture = dict(ring_stats.get('posture') or {})
+        counters = {k: ring_stats.get(k) for k in _OTEL_RING_COUNTERS}
+        agent_running = bool(ring_stats.get('agent_running'))
+    out = []
+    if isinstance(posture.get('score'), (int, float)):
+        out.append(_otel_gauge('aetherclaude.posture.score', posture['score'], now_ns))
+    for ring, info in sorted((posture.get('rings') or {}).items()):
+        status = (info or {}).get('status')
+        if status in _STATUS_SCORE:
+            out.append(_otel_gauge('aetherclaude.ring.health', _STATUS_SCORE[status], now_ns,
+                                   {'ring': ring, 'status': status}))
+    for k, v in counters.items():
+        if isinstance(v, bool):
+            v = int(v)
+        if isinstance(v, (int, float)):
+            out.append(_otel_gauge(f'aetherclaude.{k}', v, now_ns))
+    out.append(_otel_gauge('aetherclaude.agent_running', int(agent_running), now_ns))
+    for action, metric in (('blast_radius', 'aetherclaude.blast_radius.prs_24h'),
+                           ('detect', 'aetherclaude.antares.runs_24h')):
+        for state, n in _otel_action_counts(action).items():
+            out.append(_otel_gauge(metric, n, now_ns, {'state': state}))
+    return out
+
+
+def otel_metrics_exporter():
+    """Push otel_metrics_snapshot() to the local collector on a fixed interval."""
+    opener = _urlreq.build_opener(_urlreq.ProxyHandler({}))
+    resource = {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'aetherclaude-dashboard'}}]}
+    while True:
+        time.sleep(OTEL_EXPORT_INTERVAL)
+        try:
+            metrics = otel_metrics_snapshot()
+            if not metrics:
+                continue
+            body = json.dumps({'resourceMetrics': [{'resource': resource, 'scopeMetrics': [
+                {'scope': {'name': 'aetherclaude.dashboard'}, 'metrics': metrics}]}]}).encode()
+            req = _urlreq.Request(OTEL_METRICS_URL, data=body, method='POST',
+                                         headers={'Content-Type': 'application/json'})
+            opener.open(req, timeout=5).read()
+            _otel_last_error[0] = ''
+        except Exception as e:
+            msg = f'{type(e).__name__}: {e}'
+            if msg != _otel_last_error[0]:   # log each new failure once
+                print(f'otel metrics export failed ({msg})', file=sys.stderr)
+                _otel_last_error[0] = msg
+
 
 def mirror_watch():
     token = os.environ.get('CONTRIBUTORS_SYNC_TOKEN', '')
@@ -13744,6 +13835,7 @@ def main():
     threading.Thread(target=main_ci_poller,daemon=True).start()
     threading.Thread(target=active_jobs_poller,daemon=True).start()
     threading.Thread(target=mirror_watch,daemon=True).start()
+    threading.Thread(target=otel_metrics_exporter,daemon=True).start()
     threading.Thread(target=dc_gateway_watch,daemon=True).start()
     threading.Thread(target=eslogger_watch,daemon=True).start()
     threading.Thread(target=codegraph_watch,daemon=True).start()
