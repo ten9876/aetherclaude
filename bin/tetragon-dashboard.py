@@ -8071,7 +8071,6 @@ return c+`</div>`;
 let lh=`<div style="font-size:12px;font-weight:600;color:#8598b4;letter-spacing:.3px;margin-bottom:6px">LIVE SCORING &middot; Agent Observability &middot; rolling ${esc(wl)}${s.requests?` &middot; ${s.requests} run${s.requests===1?'':'s'}`:''}</div>`;
 if(q.length)lh+=card('Quality &middot; Claude Haiku judges',q);
 if(g.length)lh+=card('Guardrails &middot; share of runs flagged',g);
-lh+=`<div class="detail" style="margin-top:8px;color:#5f708a">${q.length+g.length} evaluators, scored as each run lands; action completion and efficiency judge the whole issue/PR &middot; rolling ${esc(wl)} vs ${esc(bl)} baseline${s.console?` &middot; <a href="${s.console}" target="_blank" style="color:#5de3ff;text-decoration:none">authoritative view in Galileo &#x2197;</a>`:''}</div>`;
 el.innerHTML=lh;
 }).catch(()=>{const el=document.getElementById('evq-live');if(el)el.innerHTML='';});
 // Galileo Signals — AI-generated insights over the whole agent-runs stream.
