@@ -4,8 +4,10 @@ Observability (Galileo) from the spec below.
 
 The dashboard is a Trends dashboard of the agent-runs stream (the stream's
 Trends tab), visible to everyone on the project. It starts as a copy of the
-stream's Default View; its sections and widgets are rebuilt from the spec on
-every run, so edits made in the UI are overwritten.
+stream's Default View. Sections and widgets are matched by name and updated
+in place, so their ids, and any arrangement made in the UI, survive a re-run;
+their content (metric, aggregation, chart type, text) always comes from the
+spec. Sections and widgets that aren't in the spec are deleted.
 
 Runs on an operator machine with an Agent Observability token, never on the
 agent host.
@@ -130,19 +132,39 @@ def apply(api, project, stream):
         print(f'updating {NAME} ({dash["id"]})')
     q = f'?trends_dashboard_id={dash["id"]}'
     cur = api.call('GET', trends_path(project, stream) + q)
-    for sec in cur.get('sections') or []:
-        api.call('DELETE', trends_path(project, stream, f'/sections/{sec["id"]}') + q)
-    for wid in cur.get('widgets') or []:
-        api.call('DELETE', trends_path(project, stream, f'/widgets/{wid["id"]}') + q)
     api.call('PUT', trends_path(project, stream) + q,
              {'name': NAME, 'description': DESCRIPTION, 'relative_time': RELATIVE_TIME,
               'interval_mins': INTERVAL_MINS})
+    old_secs = {sec['name']: sec for sec in cur.get('sections') or []}
+    kept_secs = set()
     for sec_name, colour, desc, widgets in SECTIONS:
-        sec = api.call('POST', trends_path(project, stream, '/sections') + q,
-                       {'name': sec_name, 'description': desc, 'color': colour})
+        body = {'name': sec_name, 'description': desc, 'color': colour}
+        sec = old_secs.get(sec_name)
+        if sec:
+            api.call('PUT', trends_path(project, stream, f'/sections/{sec["id"]}') + q, body)
+        else:
+            sec = api.call('POST', trends_path(project, stream, '/sections') + q, body)
+        kept_secs.add(sec['id'])
+        old_widgets = {wd['name']: wd for wd in sec.get('widgets') or []}
+        made = updated = 0
         for spec in widgets:
-            api.call('POST', trends_path(project, stream, '/widgets') + q, dict(spec, section_id=sec['id']))
-        print(f'  {sec_name}: {len(widgets)} widgets')
+            body = dict(spec, section_id=sec['id'])
+            old = old_widgets.pop(spec['name'], None)
+            if old:
+                api.call('PUT', trends_path(project, stream, f'/widgets/{old["id"]}') + q, body)
+                updated += 1
+            else:
+                api.call('POST', trends_path(project, stream, '/widgets') + q, body)
+                made += 1
+        for gone in old_widgets.values():
+            api.call('DELETE', trends_path(project, stream, f'/widgets/{gone["id"]}') + q)
+        print(f'  {sec_name}: {updated} updated, {made} created, {len(old_widgets)} deleted')
+    for sec in cur.get('sections') or []:
+        if sec['id'] not in kept_secs:
+            api.call('DELETE', trends_path(project, stream, f'/sections/{sec["id"]}') + q)
+            print(f'  deleted section {sec["name"]}')
+    for wid in cur.get('widgets') or []:
+        api.call('DELETE', trends_path(project, stream, f'/widgets/{wid["id"]}') + q)
     return dash['id']
 
 
