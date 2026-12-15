@@ -47,5 +47,6 @@
 # agent-run traces and reads evaluator scores with SPLUNK_AO_O11Y_TOKEN; the
 # eval job runs experiments. The interactive `claude` child has no token, so
 # reachability alone grants it nothing.
+^api\.us1\.observability\.splunkcloud\.com$
 ^app\.us1\.observability\.splunkcloud\.com$
 ^ingest\.us1\.observability\.splunkcloud\.com$
