@@ -464,7 +464,21 @@ def main():
     check('requeue: runs since the time are queued for a check of their current trace',
           queued(5)[:2] == ('T5', 'check') and queued(6) is None, str((queued(5), queued(6))))
     td._ao_requeue('2026-12-15T00:00:00Z', whole=True)
-    check('requeue whole: queued to be sent again', queued(5)[:2] == ('T5', 'send'))
+    check('requeue: a run already queued is left as it is', queued(5)[:2] == ('T5', 'check'), str(queued(5)))
+    c = sqlite3.connect(td.EVENTS_DB); c.execute('DELETE FROM ao_resend WHERE row_id=5'); c.commit(); c.close()
+    td._ao_requeue('2026-12-15T00:00:00Z', whole=True)
+    check('requeue whole: queued to be sent again, behind new runs and resends',
+          queued(5)[:2] == ('T5', 'send') and queued(5)[4] == -1, str(queued(5)))
+    c = sqlite3.connect(td.EVENTS_DB)
+    c.execute('INSERT INTO ao_sends VALUES (?, ?)', (time.time() - 3000, td.AO_HOURLY_SPAN_BUDGET))
+    c.commit(); c.close()
+    saved_spans, saved_fwd = td._ao_run_spans, td._ao_forward_isolated
+    td._ao_run_spans, td._ao_forward_isolated = (lambda e: 30), (lambda e: 1 / 0)
+    try:
+        td._ao_resend_tick(now=time.time() + 1)
+    finally:
+        td._ao_run_spans, td._ao_forward_isolated = saved_spans, saved_fwd
+    check('requeue whole: held by the hourly budget like a resend', queued(5)[1] == 'send')
     c = sqlite3.connect(td.EVENTS_DB)
     td._ao_queue(c, 7, {'flow': 'review', 'ref': '7'}, 'GONE', 'check', 0, sent_at=0)
     c.execute('DELETE FROM ao_resend WHERE row_id=5'); c.commit(); c.close()

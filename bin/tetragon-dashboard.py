@@ -1443,7 +1443,7 @@ def _ao_resend_tick(now=None):
             return
         row_id, entry_json, trace_id, attempts, priority = nxt
         entry = json.loads(entry_json)
-        if not priority and _ao_spans_since(conn, now - 3600) + _ao_run_spans(entry) > AO_HOURLY_SPAN_BUDGET:
+        if priority < 1 and _ao_spans_since(conn, now - 3600) + _ao_run_spans(entry) > AO_HOURLY_SPAN_BUDGET:
             return
         _ao_send(conn, row_id, entry, trace_id, attempts, priority)
     finally:
@@ -1473,19 +1473,23 @@ def ao_resend_worker():
 
 
 def _ao_requeue(since_iso, whole=False):
-    """--ao-requeue: queue every run recorded since since_iso for the
-    dashboard's resend worker: checked, and sent again if blank or partial
-    (whole=True: sent again regardless, replacing its trace)."""
+    """--ao-requeue: queue every run recorded since since_iso (and not queued
+    already) for the dashboard's send worker: checked, and sent again if blank
+    or partial. whole=True: sent again regardless, replacing its trace, behind
+    new runs and resends (priority -1)."""
     conn = sqlite3.connect(EVENTS_DB, timeout=30)
     try:
         rows = conn.execute("SELECT id, flow, ref, status, trace_id, jsonl_path, galileo_trace_url FROM eval_results "
                             "WHERE kind='run' AND ts >= ? AND jsonl_path IS NOT NULL ORDER BY id", (since_iso,)).fetchall()
+        queued = {r for (r,) in conn.execute('SELECT row_id FROM ao_resend')}
+        rows = [r for r in rows if r[0] not in queued]
         now = time.time()
         for i, (rid, flow, ref, status, trace_id, path, url) in enumerate(rows):
             entry = {'flow': flow, 'ref': ref, 'status': status, 'trace_id': trace_id, 'jsonl_path': path}
             _ao_queue(conn, rid, entry, _ao_trace_id_from_url(url), 'send' if whole else 'check',
-                      now + i, sent_at=0)
-        print(f"queued {len(rows)} runs recorded since {since_iso} ({'resend' if whole else 'check'})")
+                      now + i, sent_at=0, priority=-1 if whole else 0)
+        print(f"queued {len(rows)} runs recorded since {since_iso} ({'resend' if whole else 'check'}; "
+              f"{len(queued)} already queued)")
     finally:
         conn.close()
 
