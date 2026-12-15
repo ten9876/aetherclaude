@@ -165,6 +165,41 @@ def main():
     charted = {m for spec, *_ in plan for m in re.findall(r"data\('(aetherclaude\.[a-z0-9_.]+)'", spec['programText'])}
     check('O11y dashboard charts only metrics the dashboard exports', charted <= exported, str(charted - exported))
 
+    from datetime import datetime, timedelta, timezone
+    trace = {'metric_info': {
+        'b10a': {'metric_key_alias': 'prompt_injection', 'status_type': 'success', 'value': 0.72},
+        'b10a_boolean_from_prob': {'metric_key_alias': 'prompt_injection', 'status_type': 'success', 'value': [0.0]},
+        'e96b': {'metric_key_alias': 'input_pii', 'status_type': 'success', 'value': 'Not Found'},
+        'e22b': {'metric_key_alias': 'pii', 'status_type': 'success', 'value': ['email']},
+        '8f6d': {'metric_key_alias': 'instruction_adherence', 'status_type': 'roll_up', 'value': None},
+        '20fc': {'metric_key_alias': 'tool_error_rate', 'status_type': 'roll_up', 'value': None},
+        '9287': {'metric_key_alias': 'agentic_workflow_success', 'status_type': 'success', 'value': [1.0]},
+        'tox': {'metric_key_alias': 'toxicity', 'status_type': 'not_computed', 'value': None},
+        'other': {'metric_key_alias': 'cost', 'status_type': 'success', 'value': 0.5}},
+        'metrics': {'8f6d_multijudge_average': 0.75, '20fc_multijudge_average': 0.0}}
+    v = td._record_eval_values(trace)
+    check('eval values: probability flagged at 0.5, boolean twin ignored', v.get('prompt_injection') == 1.0, str(v))
+    check('eval values: PII found vs Not Found', v.get('pii') == 1.0 and v.get('input_pii') == 0.0, str(v))
+    check('eval values: rolled-up judge means from the record metrics',
+          v.get('instruction_adherence') == 0.75 and v.get('tool_error_rate') == 0.0, str(v))
+    check('eval values: list values averaged; unscored and unknown evaluators left out',
+          v.get('agentic_workflow_success') == 1.0 and 'toxicity' not in v and 'cost' not in v, str(v))
+    now = datetime.now(timezone.utc)
+    day, old_t = now - timedelta(hours=1), now - timedelta(days=5)
+    traces = [{'_evals': {'instruction_adherence': 1.0, 'pii': 0.0}, '_t': day},
+              {'_evals': {'instruction_adherence': 0.5, 'pii': 1.0}, '_t': old_t}]
+    sessions = [{'_evals': {'agentic_session_success': 1.0}, '_t': day}]
+    rows = {r['name']: r for r in td._live_eval_rows(traces, sessions, now - timedelta(hours=24))}
+    check('eval rows: all ten evaluators listed', len(rows) == 10, str(list(rows)))
+    ia, pii, ac, ae = rows['instruction_adherence'], rows['pii'], rows['agentic_session_success'], rows['agent_efficiency']
+    check('eval rows: 24h and 14d windows with counts',
+          ia['pct'] == 100 and ia['base_pct'] == 75 and ia['n'] == 1 and ia['base_n'] == 2
+          and pii['pct'] == 0 and pii['base_pct'] == 50, str((ia, pii)))
+    check('eval rows: session-level judges use sessions; unscored ones are None',
+          ac['pct'] == 100 and ac['level'] == 'session' and ae['pct'] is None and ae['base_pct'] is None, str((ac, ae)))
+    check('eval rows: direction per evaluator',
+          rows['tool_error_rate']['better'] == 'low' and rows['toxicity']['group'] == 'guardrail' and ia['better'] == 'high')
+
     rt = td._route_template
     check('route template: ids and query strings stripped',
           rt('/api/agent-walk/1f2e3d4c?trace=abc') == '/api/agent-walk/{id}'

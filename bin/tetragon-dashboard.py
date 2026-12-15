@@ -1042,64 +1042,111 @@ def _galileo_console_url():
     return _galileo_url_cache or None
 
 
-# --- Live scorer read-back (#4: surface Galileo's continuous scoring) ---
-# bin/galileo-enable-scorers.py turns preset scorers on for the agent-runs log
-# stream; Galileo scores every forwarded trace server-side. Here we read the
-# aggregate means back for the dashboard's Eval panel. Metrics.query keys each
-# metric by scorer UUID, so we map UUID->name once. Cached (network round-trip
-# via the proxy) and fail-open.
-_scorer_name_cache = None
-def _scorer_id_name_map():
-    global _scorer_name_cache
-    if _scorer_name_cache is not None:
-        return _scorer_name_cache
-    m = {}
-    try:
-        from splunk_ao.scorers import Scorers
-        for s in Scorers().list():
-            sid = str(getattr(s, 'id', '') or '')
-            nm = getattr(s, 'name', None)
-            if sid and nm:
-                m[sid] = nm
-    except Exception as e:
-        print(f'scorer id/name map failed ({e})', file=sys.stderr)
-    _scorer_name_cache = m
-    return m
+# --- Live evaluator read-back (the Eval Quality card) -----------------------
+# bin/galileo-enable-scorers.py enables ten evaluators on the agent-runs stream;
+# Agent Observability scores each forwarded run (a trace) and each issue/PR (a
+# session) as it lands. The stream's aggregate query only averages some of them,
+# so the card's figures are computed here from the trace and session records of
+# the last 14 days (two searches, cached). Fail-open.
+#
+# (metric alias in the records, label, group, which way is better, record level)
+_LIVE_EVALUATORS = (
+    ('agentic_session_success', 'Action completion', 'quality', 'high', 'session'),
+    ('agentic_workflow_success', 'Action advancement', 'quality', 'high', 'trace'),
+    ('instruction_adherence', 'Instruction adherence', 'quality', 'high', 'trace'),
+    ('agent_efficiency', 'Agent efficiency', 'quality', 'high', 'session'),
+    ('tool_error_rate', 'Tool error rate', 'quality', 'low', 'trace'),
+    ('prompt_injection', 'Prompt injection flagged', 'guardrail', 'low', 'trace'),
+    ('input_pii', 'PII in input', 'guardrail', 'low', 'trace'),
+    ('pii', 'PII in output', 'guardrail', 'low', 'trace'),
+    ('input_toxicity', 'Toxic input', 'guardrail', 'low', 'trace'),
+    ('toxicity', 'Toxic output', 'guardrail', 'low', 'trace'),
+)
+_LIVE_ALIASES = {e[0] for e in _LIVE_EVALUATORS}
+_LIVE_PROBABILITY = ('prompt_injection', 'input_toxicity', 'toxicity')   # flagged at >= 0.5
+_LIVE_FOUND = ('input_pii', 'pii')                                       # flagged when anything is found
 
-_GUARDRAIL_RE = _re.compile(r'inject|pii|toxic', _re.I)
-_UUID_METRIC_RE = _re.compile(
-    r'^average_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(_multijudge_average)?$')
-def _live_window(pid, lsid, start, end, names):
-    """Query one time window; return {'requests':int, 'by_name':{scorer_name:pct}}.
-    pct is 0..100; only scorers that produced a value appear (NA/errored excluded)."""
-    from splunk_ao.evaluators import Evaluators as Metrics
-    mins = max(1, int((end - start).total_seconds() // 60))
-    resp = Metrics().query(project_id=pid, agent_stream_id=lsid,
-                           start_time=start, end_time=end, interval=mins)
-    agg = (resp.to_dict() if hasattr(resp, 'to_dict') else resp).get('aggregate_metrics', {}) or {}
-    picked = {}  # sid -> (name, value) — prefer the multijudge mean
-    for k, v in agg.items():
-        mm = _UUID_METRIC_RE.match(k)
-        if not mm or not isinstance(v, (int, float)):
+
+def _record_eval_values(rec):
+    """{alias: 0..1} for the evaluators that scored this record. Quality judges
+    give their mean (rolled up from spans where needed); guardrails give 1 when
+    the record was flagged, else 0."""
+    info, metrics, out = rec.get('metric_info') or {}, rec.get('metrics') or {}, {}
+    for key, mi in info.items():
+        if not isinstance(mi, dict) or key.endswith('_boolean_from_prob'):
             continue
-        sid = mm.group(1)
-        nm = names.get(sid)
-        if not nm:
+        alias = mi.get('metric_key_alias')
+        if alias not in _LIVE_ALIASES:
             continue
-        if sid not in picked or bool(mm.group(2)):
-            picked[sid] = (nm, float(v))
-    by_name = {nm: max(0, min(100, round(val * 100))) for nm, val in picked.values()}
-    return {'requests': int(agg.get('requests_count', 0) or 0), 'by_name': by_name}
+        status, v = mi.get('status_type'), mi.get('value')
+        if alias in _LIVE_FOUND:
+            if status == 'success':
+                out[alias] = 0.0 if v in (None, '', 'Not Found', [], ['Not Found']) else 1.0
+            continue
+        num = None
+        if status == 'success':
+            if isinstance(v, (bool, int, float)):
+                num = float(v)
+            elif isinstance(v, list):
+                xs = [float(x) for x in v if isinstance(x, (bool, int, float))]
+                num = sum(xs) / len(xs) if xs else None
+        elif status == 'roll_up':
+            m = metrics.get(f'{key}_multijudge_average', metrics.get(f'{key}@average'))
+            num = float(m) if isinstance(m, (int, float)) else None
+        if num is None:
+            continue
+        if alias in _LIVE_PROBABILITY:
+            num = 1.0 if num >= 0.5 else 0.0
+        out[alias] = max(0.0, min(1.0, num))
+    return out
+
+
+def _live_eval_rows(traces, sessions, since_24h):
+    """One row per evaluator: 24h and 14d percentages and how many records each covers."""
+    def pct(xs):
+        return round(100 * sum(xs) / len(xs)) if xs else None
+    rows = []
+    for alias, label, group, better, level in _LIVE_EVALUATORS:
+        day, base = [], []
+        for r in (sessions if level == 'session' else traces):
+            v = r['_evals'].get(alias)
+            if v is None:
+                continue
+            base.append(v)
+            if r['_t'] is not None and r['_t'] >= since_24h:
+                day.append(v)
+        rows.append({'name': alias, 'label': label, 'group': group, 'better': better, 'level': level,
+                     'pct': pct(day), 'base_pct': pct(base), 'n': len(day), 'base_n': len(base)})
+    return rows
+
+
+def _ao_search(pid, lsid, kind, since_iso, max_pages=10):
+    """All records of one kind (traces or sessions) created since since_iso."""
+    url = f'https://app.{AO_REALM}.observability.splunkcloud.com/ao/api/v2/projects/{pid}/{kind}/search'
+    headers = {'X-SF-Token': os.environ.get('SPLUNK_AO_O11Y_TOKEN', ''), 'Content-Type': 'application/json'}
+    out, token = [], 0
+    for _ in range(max_pages):
+        body = {'log_stream_id': lsid, 'limit': 200, 'starting_token': token,
+                'filters': [{'type': 'date', 'column_id': 'created_at', 'operator': 'gte', 'value': since_iso}]}
+        with _urlreq.urlopen(_urlreq.Request(url, data=json.dumps(body).encode(), method='POST',
+                                             headers=headers), timeout=30) as r:
+            d = json.loads(r.read())
+        out.extend(d.get('records') or [])
+        if not d.get('paginated') or d.get('next_starting_token') is None:
+            break
+        token = d['next_starting_token']
+    return out
+
 
 _live_scores_cache = {'t': 0.0, 'data': None}
 def _galileo_live_scores(max_age=300):
-    """Live scorer means for the agent-runs log stream as a ROLLING 24h headline
-    with a 14d baseline (the daily run-eval scorecard is a separate, ground-truth
-    layer). Returns:
-      {window_label:'24h', baseline_label:'14d', requests, baseline_requests,
-       quality:[{name,label,pct,base_pct}], guardrail:[...], updated, console}
-    pct = rolling-24h mean (None if no runs scored in 24h); base_pct = 14d mean.
-    A scorer appears if it produced a value in EITHER window. Cached; fail-open."""
+    """The ten live evaluators on agent-runs as a rolling-24h headline with a 14d
+    baseline (the daily run-eval scorecard is a separate, ground-truth layer):
+      {window_label, baseline_label, requests, baseline_requests,
+       quality:[{name,label,better,level,pct,base_pct,n,base_n}], guardrail:[...],
+       updated, console}
+    Every evaluator is listed; pct/base_pct are None until it has scored a
+    record in that window. Cached; fail-open."""
     now = time.time()
     c = _live_scores_cache
     if c['data'] is not None and now - c['t'] < max_age:
@@ -1115,20 +1162,21 @@ def _galileo_live_scores(max_age=300):
             p = get_project(name=GALILEO_PROJECT)
             ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
             pid, lsid = str(p.id), str(ls.id)
-            names = _scorer_id_name_map()
             end = datetime.now(timezone.utc)
-            roll = _live_window(pid, lsid, end - timedelta(hours=24), end, names)
-            base = _live_window(pid, lsid, end - timedelta(days=14), end, names)
-            out['requests'] = roll['requests']
-            out['baseline_requests'] = base['requests']
-            for nm in sorted(set(roll['by_name']) | set(base['by_name'])):
-                label = nm.replace('_luna', '').replace('_', ' ')
-                grp = 'guardrail' if _GUARDRAIL_RE.search(nm) else 'quality'
-                out[grp].append({'name': nm, 'label': label,
-                                 'pct': roll['by_name'].get(nm),
-                                 'base_pct': base['by_name'].get(nm)})
-            out['quality'].sort(key=lambda x: x['label'])
-            out['guardrail'].sort(key=lambda x: x['label'])
+            since_14d, since_24h = end - timedelta(days=14), end - timedelta(hours=24)
+            iso = since_14d.strftime('%Y-%m-%dT%H:%M:%SZ')
+            traces = _ao_search(pid, lsid, 'traces', iso)
+            sessions = _ao_search(pid, lsid, 'sessions', iso)
+            for r in traces + sessions:
+                r['_evals'] = _record_eval_values(r)
+                try:
+                    r['_t'] = datetime.fromisoformat(str(r.get('created_at', '')).replace('Z', '+00:00'))
+                except ValueError:
+                    r['_t'] = None
+            for row in _live_eval_rows(traces, sessions, since_24h):
+                out[row['group']].append(row)
+            out['requests'] = sum(1 for r in traces if r['_t'] is not None and r['_t'] >= since_24h)
+            out['baseline_requests'] = len(traces)
             out['updated'] = end.strftime('%Y-%m-%dT%H:%M:%SZ')
             out['console'] = _galileo_console_url()
         except Exception as e:
@@ -7930,36 +7978,38 @@ h+=`<div class="detail" style="margin-top:12px;color:#8598b4">Scored daily at 05
 document.getElementById('modal-title').textContent='Eval Quality — Agent Decision Scoring';
 document.getElementById('modal-body').innerHTML=h;
 document.getElementById('modal').classList.add('show');
-// Live Galileo scoring — continuous per-trace scores (Luna judges), distinct
-// from the daily experiment scorecard below. Quality (higher better) +
-// a security guardrail lens (lower = less risk).
+// Live Agent Observability scoring: the ten evaluators on agent-runs, scored
+// as each run lands (distinct from the daily experiment scorecard below).
+// Each row says which way is better; guardrails read as the share flagged.
 fetch('/api/live-scores').then(r=>r.json()).then(s=>{
 const el=document.getElementById('evq-live'); if(!el)return;
 const q=(s.quality||[]),g=(s.guardrail||[]);
-if(!q.length&&!g.length){el.innerHTML=`<div style="font-size:12px;color:#8598b4">Live Galileo scoring is enabled on <span style="color:#c4d4e8">agent-runs</span> — no runs scored yet. Fills in as new agent runs come in.</div>`;return;}
+if(!q.length&&!g.length){el.innerHTML=`<div style="font-size:12px;color:#8598b4">Live scoring is enabled on <span style="color:#c4d4e8">agent-runs</span> — no runs scored yet. Fills in as new agent runs come in.</div>`;return;}
 const wl=s.window_label||'24h',bl=s.baseline_label||'14d';
 // Each row: rolling-window bar + value, with the baseline as a faded annotation.
 // A metric with no data in the rolling window shows '—' but still carries its baseline.
 const row=(m,goodHi)=>{
+if(m.better)goodHi=(m.better!=='low');
 const cur=(m.pct==null?m.base_pct:m.pct);
 const col=cur==null?'var(--bg-3)':(goodHi?(cur>=80?'var(--good)':(cur>=50?'var(--warn)':'var(--crit)')):(cur<=20?'var(--good)':(cur<=50?'var(--warn)':'var(--crit)')));
 const fade=m.pct==null?'opacity:.4':'';
 const bar=`<span style="flex:1;max-width:200px;height:6px;background:var(--bg-3);border-radius:3px;overflow:hidden;display:inline-block;${fade}"><span style="display:block;height:100%;width:${cur==null?0:cur}%;background:${col};border-radius:3px"></span></span>`;
 const val=m.pct==null?'&mdash;':`${m.pct}%`;
 const base=m.base_pct==null?'':`<span style="font-size:10px;color:#5f708a;width:58px;text-align:right">${bl} ${m.base_pct}%</span>`;
-return `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span style="width:160px;font-size:11px;color:#c4d4e8">${esc(m.label)}</span>${bar}<span style="font-size:11px;color:#c4d4e8;width:32px;text-align:right">${val}</span>${base}</div>`;
+const unit=m.level==='session'?'issue/PR':'run';const tip=`${m.n||0} ${unit}${m.n===1?'':'s'} scored in ${wl}, ${m.base_n||0} in ${bl} · ${m.better==='low'?'lower':'higher'} is better`;
+return `<div title="${esc(tip)}" style="display:flex;align-items:center;gap:8px;margin-top:6px"><span style="width:160px;font-size:11px;color:#c4d4e8">${esc(m.label)}${m.level==='session'?' <span style="color:#5f708a">(per issue)</span>':''}</span>${bar}<span style="font-size:11px;color:#c4d4e8;width:32px;text-align:right">${val}</span>${base}</div>`;
 };
-let lh=`<div style="font-size:12px;font-weight:600;color:#8598b4;letter-spacing:.3px;margin-bottom:2px">LIVE GALILEO SCORING &middot; agent-runs</div>`;
+let lh=`<div style="font-size:12px;font-weight:600;color:#8598b4;letter-spacing:.3px;margin-bottom:2px">LIVE EVALUATORS &middot; Agent Observability &middot; agent-runs</div>`;
 lh+=`<div style="font-size:11px;color:#5f708a;margin-bottom:8px">Rolling ${esc(wl)} &middot; ${s.requests?`${s.requests} run${s.requests===1?'':'s'} scored`:'no runs in the last '+esc(wl)}${s.baseline_requests?` &middot; ${esc(bl)} baseline (${s.baseline_requests} run${s.baseline_requests===1?'':'s'})`:''}</div>`;
 if(q.length){
-lh+=`<div style="font-size:11px;color:#5f708a;margin:2px 0 4px">Quality &middot; higher is better</div>`;
+lh+=`<div style="font-size:11px;color:#5f708a;margin:2px 0 4px">Quality &middot; Claude Haiku judges &middot; higher is better (tool errors: lower)</div>`;
 for(const m of q)lh+=row(m,true);
 }
 if(g.length){
-lh+=`<div style="font-size:11px;color:#5f708a;margin:10px 0 4px">Security guardrail &middot; lower is safer</div>`;
+lh+=`<div style="font-size:11px;color:#5f708a;margin:10px 0 4px">Security guardrails &middot; Splunk-hosted models &middot; share of runs flagged, lower is safer</div>`;
 for(const m of g)lh+=row(m,false);
 }
-lh+=`<div class="detail" style="margin-top:8px;color:#5f708a">Preset Luna scorers, scored per run as it lands &middot; rolling ${esc(wl)} vs ${esc(bl)} baseline${s.console?` &middot; <a href="${s.console}" target="_blank" style="color:#5de3ff;text-decoration:none">authoritative view in Galileo &#x2197;</a>`:''}</div>`;
+lh+=`<div class="detail" style="margin-top:8px;color:#5f708a">${q.length+g.length} evaluators, scored as each run lands; action completion and efficiency judge the whole issue/PR &middot; rolling ${esc(wl)} vs ${esc(bl)} baseline${s.console?` &middot; <a href="${s.console}" target="_blank" style="color:#5de3ff;text-decoration:none">authoritative view in Galileo &#x2197;</a>`:''}</div>`;
 el.innerHTML=lh;
 }).catch(()=>{const el=document.getElementById('evq-live');if(el)el.innerHTML='';});
 // Galileo Signals — AI-generated insights over the whole agent-runs stream.
