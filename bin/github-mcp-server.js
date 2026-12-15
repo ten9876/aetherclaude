@@ -258,6 +258,51 @@ async function handleToolCall(name, args) {
     } catch(e) { audit(name,args,`ERROR: ${e.message}`); return {content:[{type:'text',text:`Error: ${e.message}`}],isError:true}; }
 }
 
+// --- OpenTelemetry (Splunk APM): one SERVER span per tool call ---
+// Active only when the server runs with `node --require
+// <node-otel>/node_modules/@splunk/otel/instrument` and NODE_PATH reaching that
+// node_modules (config/node-otel/, wired by bin/mcp-config-otel.py). The span
+// joins the agent run's trace through the TRACEPARENT the server inherits from
+// Claude Code; the preloaded http/https instrumentation adds the GitHub calls
+// under it. Tool arguments, results, headers and bodies are not recorded.
+// Nothing here writes to stdout, the JSON-RPC channel.
+let otelApi=null, otelTracer=null;
+try { otelApi=require('@opentelemetry/api'); otelTracer=otelApi.trace.getTracer('aetherclaude.github-mcp'); } catch(e) { otelApi=null; }
+function otelOutcome(res){
+    if(!res||!res.isError) return ['ok',null];
+    const text=(res.content&&res.content[0]&&res.content[0].text)||'';
+    if(/^Error: RATE LIMITED/.test(text)) return ['rate_limited',null];
+    if(/^Error: BLOCKED/.test(text)) return ['blocked',null];
+    const gh=text.match(/^Error: GitHub API (\d{3})/);
+    if(gh) return ['github_error',Number(gh[1])];
+    return ['error',null];
+}
+async function tracedToolCall(name,args){
+    if(!otelTracer) return handleToolCall(name,args);
+    const parent=process.env.TRACEPARENT
+        ? otelApi.propagation.extract(otelApi.ROOT_CONTEXT,{traceparent:process.env.TRACEPARENT})
+        : otelApi.ROOT_CONTEXT;
+    return otelTracer.startActiveSpan(`mcp ${name}`,{kind:otelApi.SpanKind.SERVER,attributes:{'rpc.system':'mcp','mcp.tool':name}},parent,async span=>{
+        try {
+            const res=await handleToolCall(name,args);
+            const [outcome,ghStatus]=otelOutcome(res);
+            span.setAttribute('mcp.outcome',outcome);
+            if(ghStatus) span.setAttribute('github.status',ghStatus);
+            if(outcome==='github_error'||outcome==='error') span.setStatus({code:otelApi.SpanStatusCode.ERROR});
+            return res;
+        } finally { span.end(); }
+    });
+}
+// Flush spans before the process goes away (Claude Code closes stdin or sends
+// SIGTERM at the end of a session).
+let otelStopping=false;
+async function otelStopAndExit(code){
+    if(otelStopping) return; otelStopping=true;
+    try { const so=require('@splunk/otel'); if(otelApi&&so.stop) await Promise.race([so.stop(),new Promise(r=>setTimeout(r,2000))]); } catch(e) {}
+    process.exit(code);
+}
+if(otelApi){ process.stdin.on('end',()=>otelStopAndExit(0)); process.on('SIGTERM',()=>otelStopAndExit(0)); }
+
 // --- MCP stdio ---
 let buf='';
 process.stdin.setEncoding('utf8');
@@ -269,7 +314,7 @@ async function handleMsg(line){
     case 'initialize': r={jsonrpc:'2.0',id:m.id,result:{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'aetherclaude-github',version:'3.0.0'}}}; break;
     case 'notifications/initialized': return;
     case 'tools/list': r={jsonrpc:'2.0',id:m.id,result:{tools:Object.entries(tools).map(([n,d])=>({name:n,description:d.description,inputSchema:d.inputSchema}))}}; break;
-    case 'tools/call': const res=await handleToolCall(m.params.name,m.params.arguments); r={jsonrpc:'2.0',id:m.id,result:res}; break;
+    case 'tools/call': const res=await tracedToolCall(m.params.name,m.params.arguments); r={jsonrpc:'2.0',id:m.id,result:res}; break;
     default: r={jsonrpc:'2.0',id:m.id,error:{code:-32601,message:`Unknown: ${m.method}`}};
     }
     if(r) process.stdout.write(JSON.stringify(r)+'\n');

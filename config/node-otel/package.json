@@ -1,0 +1,8 @@
+{
+  "name": "aetherclaude-node-otel",
+  "private": true,
+  "description": "Splunk Distribution of OpenTelemetry JS for the GitHub MCP server (preloaded with node --require). Installed to /Users/Shared/aetherclaude/node-otel by scripts/deploy.sh.",
+  "dependencies": {
+    "@splunk/otel": "4.14.0"
+  }
+}

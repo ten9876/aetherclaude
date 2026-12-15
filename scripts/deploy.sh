@@ -179,6 +179,29 @@ if [ -x /usr/local/lib/aetherclaude-otel/otelcol ] && [ -f "$OC_CFG" ]; then
     fi
 fi
 
+echo "==> OpenTelemetry for the GitHub MCP server"
+# Splunk's OpenTelemetry distribution for Node, pinned by config/node-otel's
+# lockfile, installed outside the repo when the lockfile changes. No package
+# install scripts run (--ignore-scripts); the profiler they would build stays
+# off. mcp-config-otel.py then points the MCP server at bin/mcp-otel-preload.js,
+# or back to a plain start if the install is missing. Never fatal.
+NO_SRC="$REPO_DIR/config/node-otel"
+NO_DIR=/Users/Shared/aetherclaude/node-otel
+NO_STAMP=/Users/Shared/aetherclaude/cache/node-otel.sha256
+no_sum=$(cat "$NO_SRC/package.json" "$NO_SRC/package-lock.json" | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat "$NO_STAMP" 2>/dev/null || true)" != "$no_sum" ]; then
+    if sudo mkdir -p "$NO_DIR" \
+       && sudo cp "$NO_SRC/package.json" "$NO_SRC/package-lock.json" "$NO_DIR/" \
+       && sudo /bin/sh -c "cd '$NO_DIR' && /opt/homebrew/bin/npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error --cache /Users/Shared/aetherclaude/cache/npm-cache" >/dev/null; then
+        sudo chmod -R a+rX "$NO_DIR"
+        echo "$no_sum" | sudo -u jeremy tee "$NO_STAMP" >/dev/null
+        echo "   installed $(sudo /opt/homebrew/bin/node -p "require('$NO_DIR/node_modules/@splunk/otel/package.json').version" 2>/dev/null | sed 's/^/@splunk\/otel /')"
+    else
+        echo "   WARNING: node-otel install failed (the MCP server runs untraced)"
+    fi
+fi
+sudo "$REPO_DIR/bin/mcp-config-otel.py" 2>&1 | sed "s/^/   /" || true
+
 echo "==> Asserting power-failure auto-recovery settings"
 # Server power posture, asserted every deploy (idempotent) so an OS update
 # or manual System Settings change can't silently strip it:
