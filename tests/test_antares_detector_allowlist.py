@@ -156,7 +156,7 @@ try:
     real_gen = det.generate
     det.generate = lambda prompt, timeout=60: 'I think the bug is somewhere in src.'
     try:
-        res = det.localize(repo, '', 'test context', 15)
+        res = det.localize(repo, '', 'test context', 15, prompt='legacy')
     finally:
         det.generate = real_gen
     check(f'no tool call -> no_tool_call verdict ({res.get("verdict")})',

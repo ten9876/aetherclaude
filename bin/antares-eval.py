@@ -19,8 +19,17 @@ commit that last wrote most of the base lines the fix changed, as git blame
 at base sees them: the change a review would have seen the bug arrive in.
 The detector runs on that commit with the PR-review context (its changed
 file list, no CWE):
-  pr       that context alone            — PR review before seeding
-  pr+seed  plus Cartographer's PR candidates (--overlay-file)
+  pr           that context alone            — PR review before seeding
+  pr+seed      plus Cartographer's PR candidates (--overlay-file)
+  pr+cwe       that context and the entry's CWE (the Detector adds the
+               Cartographer's repo-wide slice for that CWE by default)
+  pr+seed+cwe  that context, the CWE and the PR candidates filtered to the
+               CWE's categories (the repo-wide slice when that is empty)
+The arms above use the detector's legacy prompt. Two arms run it as PR
+review now does, with the model card's prompt on the PR's Cartographer
+scope (--pr-scope):
+  pr+card      the entry's CWE only: the ceiling, the class known
+  pr+sweep     bin/antares-pr.py's class sweep, no class given
 The graph is today's main, so seeds for an old commit are approximate:
 hunk-header names carry over, line spans may not.
 
@@ -47,7 +56,8 @@ DEFAULT_SOURCE = '/Users/aetherclaude/workspace/AetherSDR'
 DEFAULT_EVAL_REPO = '/Users/aetherclaude/data/antares/eval/repo'
 CONTEXT_BYTES = 3500          # what run_antares_detector passes (head -c 3500)
 ARMS = ('cwe', 'cwe+ctx', 'ctx')
-PR_ARMS = ('pr', 'pr+seed')
+PR_ARMS = ('pr', 'pr+seed', 'pr+cwe', 'pr+seed+cwe', 'pr+card', 'pr+sweep')
+DEFAULT_PR_RUNNER = '/Users/aetherclaude/bin/antares-pr.py'
 DEFAULT_CARTOGRAPHER = '/Users/aetherclaude/bin/codegraph-cartographer.py'
 
 
@@ -101,19 +111,23 @@ def introducing_commit(repo, entry):
 
 
 def pr_inputs(repo, entry, cartographer, workdir):
-    """(sha, changed files, overlay path) for the entry's introducing commit."""
+    """(sha, changed files, overlay path, CWE-filtered overlay path) for the
+    entry's introducing commit."""
     sha = introducing_commit(repo, entry)
     if not sha or not git(repo, 'rev-parse', '--verify', '--quiet', sha + '^').strip():
-        return '', [], ''
+        return '', [], '', '', ''
     files = [f for f in git(repo, 'diff', '--name-only', sha + '^', sha).splitlines() if f][:30]
     diff_path = os.path.join(workdir, f'{entry["id"]}.diff')
     with open(diff_path, 'w') as fh:
         fh.write(git(repo, 'diff', '-U0', sha + '^', sha))
-    overlay = os.path.join(workdir, f'{entry["id"]}.seed.md')
-    with open(overlay, 'w') as fh:
-        fh.write(subprocess.run(['/usr/bin/python3', cartographer, '--pr-candidates', diff_path],
-                                capture_output=True, text=True, timeout=120).stdout)
-    return sha, files, overlay
+    overlays = []
+    for suffix, extra in (('seed', []), ('seed-cwe', ['--cwe', entry['cwe']] if entry.get('cwe') else [])):
+        path = os.path.join(workdir, f'{entry["id"]}.{suffix}.md')
+        with open(path, 'w') as fh:
+            fh.write(subprocess.run(['/usr/bin/python3', cartographer, '--pr-candidates', diff_path] + extra,
+                                    capture_output=True, text=True, timeout=120).stdout)
+        overlays.append(path)
+    return sha, files, overlays[0], overlays[1], diff_path
 
 
 def seed_files(overlay):
@@ -137,13 +151,36 @@ def done_keys(out):
     return keys
 
 
-def run_detector(detector, repo, entry, arm, max_commands, pr=None):
+def run_detector(detector, repo, entry, arm, max_commands, pr=None, cartographer=None,
+                 runner=None):
+    if arm == 'pr+sweep':
+        out = os.path.join(os.path.dirname(pr['diff']), f'{entry["id"]}.sweep.json')
+        proc = subprocess.run(['/usr/bin/python3', runner, '--repo', repo, '--diff', pr['diff'],
+                               '--pr', f'eval-{entry["id"]}', '--out', out],
+                              capture_output=True, text=True, timeout=7200)
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            return {'verdict': 'error', 'error': (proc.stderr or proc.stdout)[-400:], 'candidates': []}
     argv = ['/usr/bin/python3', detector, '--repo', repo, '--issue', f'eval-{entry["id"]}',
             '--max-commands', str(max_commands)]
-    if arm in PR_ARMS:
+    if arm == 'pr+card':
+        scope = os.path.join(os.path.dirname(pr['diff']), f'{entry["id"]}.scope.txt')
+        with open(scope, 'w') as fh:
+            fh.write(subprocess.run(['/usr/bin/python3', cartographer, '--pr-scope', pr['diff'],
+                                     '--repo', repo], capture_output=True, text=True,
+                                    timeout=300).stdout)
+        argv += ['--prompt', 'card', '--cwe', entry['cwe'], '--scope-file', scope]
+    else:
+        argv += ['--prompt', 'legacy']
+    if arm in PR_ARMS and arm != 'pr+card':
         argv += ['--context', 'Changed files in this PR:\n' + '\n'.join(pr['files'])]
         if arm == 'pr+seed' and os.path.getsize(pr['overlay']):
             argv += ['--overlay-file', pr['overlay']]
+        if arm in ('pr+cwe', 'pr+seed+cwe'):
+            argv += ['--cwe', entry['cwe']]
+        if arm == 'pr+seed+cwe' and os.path.getsize(pr['overlay_cwe']):
+            argv += ['--overlay-file', pr['overlay_cwe']]
     if arm in ('cwe', 'cwe+ctx'):
         argv += ['--cwe', entry['cwe']]
     if arm in ('cwe+ctx', 'ctx'):
@@ -174,15 +211,17 @@ def cmd_run(a):
             continue
         pr = None
         if any(arm in PR_ARMS for arm, _ in todo):
-            sha, files, overlay = pr_inputs(a.eval_repo, e, a.cartographer, workdir)
+            sha, files, overlay, overlay_cwe, diff_path = pr_inputs(a.eval_repo, e, a.cartographer, workdir)
             if not sha:
                 print(f"{e['id']:28} no introducing commit found — PR arms skipped", flush=True)
                 todo = [(arm, n) for arm, n in todo if arm not in PR_ARMS]
             else:
-                pr = {'sha': sha, 'files': files, 'overlay': overlay, 'seed': seed_files(overlay)}
+                pr = {'sha': sha, 'files': files, 'overlay': overlay, 'seed': seed_files(overlay),
+                      'overlay_cwe': overlay_cwe, 'seed_cwe': seed_files(overlay_cwe), 'diff': diff_path}
         for arm, n in sorted(todo, key=lambda t: t[0] in PR_ARMS):
             checkout(a.eval_repo, pr['sha'] if arm in PR_ARMS else e['base'])
-            res = run_detector(a.detector, a.eval_repo, e, arm, a.max_commands, pr)
+            res = run_detector(a.detector, a.eval_repo, e, arm, a.max_commands, pr,
+                               a.cartographer, a.pr_runner)
             rec = {'label': a.label, 'id': e['id'], 'kind': e['kind'], 'arm': arm, 'run': n,
                    'cwe': e['cwe'], 'ground_truth': e['ground_truth'],
                    'verdict': res.get('verdict'), 'candidates': res.get('candidates') or [],
@@ -190,9 +229,10 @@ def cmd_run(a):
                    'error': res.get('error'), 'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
             rec.update(score(rec['candidates'], e['ground_truth']))
             if arm in PR_ARMS:
+                seed = pr['seed_cwe'] if arm.endswith('+cwe') else pr['seed']
                 rec.update({'introducing': pr['sha'], 'gt_in_changed': bool(set(pr['files']) & set(e['ground_truth'])),
-                            'gt_in_seed': bool(set(pr['seed']) & set(e['ground_truth'])),
-                            'seed_files': len(pr['seed'])})
+                            'gt_in_seed': bool(set(seed) & set(e['ground_truth'])),
+                            'seed_files': len(seed)})
             with open(a.out, 'a') as fh:
                 fh.write(json.dumps(rec) + '\n')
             print(f"{e['id']:28} {arm:8} #{n} {rec['verdict']:16} "
@@ -258,6 +298,7 @@ def main():
     r.add_argument('--arms', default=','.join(ARMS),
                    help=f"Comma-separated, from {', '.join(ARMS + PR_ARMS)}.")
     r.add_argument('--cartographer', default=DEFAULT_CARTOGRAPHER)
+    r.add_argument('--pr-runner', default=DEFAULT_PR_RUNNER)
     r.add_argument('--runs', type=int, default=3)
     r.add_argument('--max-commands', type=int, default=15)
     r.add_argument('--only', default='', help='Comma-separated entry ids.')

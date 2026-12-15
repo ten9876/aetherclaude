@@ -430,6 +430,68 @@ def render_pr_candidates(cands, head_sha='', cwe=''):
     return text
 
 
+PR_SCOPE_MAX_BYTES = 10_000_000   # the model card: performance degrades on repos >10 MB
+_SIBLING_EXT = ('.h', '.hpp', '.cpp', '.cc', '.cxx', '.mm', '.c')
+
+
+def _with_siblings(path, repo):
+    """path plus its header/source counterparts (Foo.h <-> Foo.cpp) in repo."""
+    base = path.rsplit('.', 1)[0]
+    out = [path]
+    for ext in _SIBLING_EXT:
+        sib = base + ext
+        if sib != path and os.path.isfile(os.path.join(repo, sib)):
+            out.append(sib)
+    return out
+
+
+def pr_scope(conn, diff_text, repo, max_bytes=PR_SCOPE_MAX_BYTES, hops=PR_HOPS):
+    """The files the Detector searches for a PR: the changed code files, then
+    the files of the callers and callees within `hops` calls of the changed
+    functions (nearest first, then most central), each with its header/source
+    counterpart, until max_bytes. Paths are repo-relative and exist in repo.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import codegraph_pr as cp
+    order = []
+    for p in cp.changed_paths(diff_text):
+        if p.endswith(cp.CODE_EXT):
+            order += _with_siblings(p, repo)
+    parsed = cp.parse_ranges(diff_text)
+    seeds, _ = cp.seed_symbols(conn, parsed) if parsed['ranges'] or parsed['new_files'] else (set(), {})
+    if seeds:
+        kinds = ('calls', 'signal_slot')
+        reach = cp.neighbours(conn, seeds, hops, 'callers', kinds=kinds, cap=3000)
+        for sid, d in cp.neighbours(conn, seeds, hops, 'callees', kinds=kinds, cap=3000).items():
+            reach[sid] = min(d, reach.get(sid, d))
+        rank = {}
+        ids = list(reach)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            ph = ','.join('?' * len(chunk))
+            for r in conn.execute(
+                    f'SELECT id, file_path, COALESCE(betweenness, 0) bet FROM symbols WHERE id IN ({ph})',
+                    chunk):
+                key = (reach[r['id']], -r['bet'])
+                if r['file_path'] not in rank or key < rank[r['file_path']]:
+                    rank[r['file_path']] = key
+        for f in sorted(rank, key=lambda f: (rank[f], f)):
+            order += _with_siblings(f, repo)
+    scope, total = [], 0
+    for f in order:
+        if f in scope:
+            continue
+        full = os.path.join(repo, f)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        size = os.path.getsize(full)
+        if total + size > max_bytes:
+            continue
+        scope.append(f)
+        total += size
+    return scope, total
+
+
 def _atomic_write(path, text):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -450,7 +512,35 @@ def main():
     ap.add_argument('--pr-candidates', metavar='DIFF_FILE',
                     help="Print the Detector seed for a PR's diff to stdout (with --cwe: only "
                          'the categories that CWE implicates).')
+    ap.add_argument('--pr-scope', metavar='DIFF_FILE',
+                    help="Print the files the Detector should search for a PR's diff, one per "
+                         'line (needs --repo, the PR head checkout).')
+    ap.add_argument('--repo', help='PR head checkout, for --pr-scope.')
+    ap.add_argument('--max-bytes', type=int, default=PR_SCOPE_MAX_BYTES)
     args = ap.parse_args()
+
+    if args.pr_scope:
+        # Fail-open: the changed files alone when the graph is unavailable.
+        try:
+            with open(args.pr_scope, errors='replace') as f:
+                diff = f.read()
+            if os.path.exists(args.db):
+                conn = _ro(args.db)
+                try:
+                    scope, total = pr_scope(conn, diff, args.repo, args.max_bytes)
+                finally:
+                    conn.close()
+            else:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import codegraph_pr as cp
+                scope = [p for p in cp.changed_paths(diff)
+                         if os.path.isfile(os.path.join(args.repo, p))]
+                total = sum(os.path.getsize(os.path.join(args.repo, p)) for p in scope)
+            sys.stdout.write(''.join(p + '\n' for p in scope))
+            print(f'cartographer: --pr-scope {len(scope)} files, {total:,} bytes', file=sys.stderr)
+        except Exception as e:
+            print(f'cartographer: --pr-scope failed: {type(e).__name__}: {e}', file=sys.stderr)
+        return 0
 
     if not os.path.exists(args.db):
         # Graceful: consumers that inline our stdout (implement-fix) get an

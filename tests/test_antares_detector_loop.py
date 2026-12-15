@@ -68,12 +68,12 @@ class Script:
         return self.replies.pop(0) if self.replies else call('submit_no_vulnerability_found')
 
 
-def run(replies, max_commands=15, cwe='CWE-787'):
+def run(replies, max_commands=15, cwe='CWE-787', prompt='legacy'):
     script = Script(replies)
     real_gen, real_carto = det.generate, det.cartographer_slice
     det.generate, det.cartographer_slice = script, (lambda cwe: '')
     try:
-        return det.localize(repo, cwe, 'packet parser crash', max_commands), script
+        return det.localize(repo, cwe, 'packet parser crash', max_commands, prompt=prompt), script
     finally:
         det.generate, det.cartographer_slice = real_gen, real_carto
 

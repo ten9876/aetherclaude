@@ -1,0 +1,105 @@
+{
+  "_source": "MITRE CWE List via https://cwe-api.mitre.org (Name and Description fields, fetched 2026-12-14). CWE is a registered trademark of The MITRE Corporation; the content is used under the CWE Terms of Use, https://cwe.mitre.org/about/termsofuse.html.",
+  "cwe": {
+    "CWE-20": {
+      "name": "Improper Input Validation",
+      "description": "The product receives input or data, but it does not validate or incorrectly validates that the input has the properties that are required to process the data safely and correctly."
+    },
+    "CWE-22": {
+      "name": "Improper Limitation of a Pathname to a Restricted Directory",
+      "description": "The product uses external input to construct a pathname that is intended to identify a file or directory that is located underneath a restricted parent directory, but the product does not properly neutralize special elements within the pathname that can cause the pathname to resolve to a location that is outside of the restricted directory."
+    },
+    "CWE-78": {
+      "name": "Improper Neutralization of Special Elements used in an OS Command",
+      "description": "The product constructs all or part of an OS command using externally-influenced input from an upstream component, but it does not neutralize or incorrectly neutralizes special elements that could modify the intended OS command before it is sent to a downstream component."
+    },
+    "CWE-119": {
+      "name": "Improper Restriction of Operations within the Bounds of a Memory Buffer",
+      "description": "The product performs operations on a memory buffer, but it reads from or writes to a memory location outside the buffer's intended boundary."
+    },
+    "CWE-120": {
+      "name": "Buffer Copy without Checking Size of Input",
+      "description": "The product copies an input buffer to an output buffer without verifying that the size of the input buffer is less than the size of the output buffer."
+    },
+    "CWE-121": {
+      "name": "Stack-based Buffer Overflow",
+      "description": "The product writes past the end of a buffer that was allocated on the stack."
+    },
+    "CWE-122": {
+      "name": "Heap-based Buffer Overflow",
+      "description": "The product writes past the end of a buffer that was allocated on the heap."
+    },
+    "CWE-125": {
+      "name": "Out-of-bounds Read",
+      "description": "The product reads data past the end, or before the beginning, of the intended buffer."
+    },
+    "CWE-131": {
+      "name": "Incorrect Calculation of Buffer Size",
+      "description": "The product does not correctly calculate the size to be used when allocating a buffer."
+    },
+    "CWE-134": {
+      "name": "Use of Externally-Controlled Format String",
+      "description": "The product uses a function that accepts a format string as an argument, but the format string originates from an external source."
+    },
+    "CWE-190": {
+      "name": "Integer Overflow or Wraparound",
+      "description": "The product performs a calculation that can produce an integer overflow or wraparound when the logic assumes that the resulting value will always be larger than the original value. This occurs when an integer value is incremented to a value that is too large to store in the associated representation. When this occurs, the value may become a very small or negative number."
+    },
+    "CWE-191": {
+      "name": "Integer Underflow (Wrap or Wraparound)",
+      "description": "The product subtracts one value from another, such that the result is less than the minimum allowable integer value, which produces a value that is not equal to the correct result."
+    },
+    "CWE-362": {
+      "name": "Concurrent Execution using Shared Resource with Improper Synchronization",
+      "description": "The product contains a concurrent code sequence that requires temporary, exclusive access to a shared resource, but a timing window exists in which the shared resource can be modified by another code sequence operating concurrently."
+    },
+    "CWE-369": {
+      "name": "Divide By Zero",
+      "description": "The product divides a value by zero."
+    },
+    "CWE-400": {
+      "name": "Uncontrolled Resource Consumption",
+      "description": "The product does not properly control the allocation and maintenance of a limited resource."
+    },
+    "CWE-401": {
+      "name": "Missing Release of Memory after Effective Lifetime",
+      "description": "The product does not sufficiently track and release allocated memory after it has been used, making the memory unavailable for reallocation and reuse."
+    },
+    "CWE-415": {
+      "name": "Double Free",
+      "description": "The product calls free() twice on the same memory address."
+    },
+    "CWE-416": {
+      "name": "Use After Free",
+      "description": "The product reuses or references memory after it has been freed. At some point afterward, the memory may be allocated again and saved in another pointer, while the original pointer references a location somewhere within the new allocation. Any operations using the original pointer are no longer valid because the memory \"belongs\" to the code that operates on the new pointer."
+    },
+    "CWE-476": {
+      "name": "NULL Pointer Dereference",
+      "description": "The product dereferences a pointer that it expects to be valid but is NULL."
+    },
+    "CWE-502": {
+      "name": "Deserialization of Untrusted Data",
+      "description": "The product deserializes untrusted data without sufficiently ensuring that the resulting data will be valid."
+    },
+    "CWE-667": {
+      "name": "Improper Locking",
+      "description": "The product does not properly acquire or release a lock on a resource, leading to unexpected resource state changes and behaviors."
+    },
+    "CWE-770": {
+      "name": "Allocation of Resources Without Limits or Throttling",
+      "description": "The product allocates a reusable resource or group of resources on behalf of an actor without imposing any intended restrictions on the size or number of resources that can be allocated."
+    },
+    "CWE-787": {
+      "name": "Out-of-bounds Write",
+      "description": "The product writes data past the end, or before the beginning, of the intended buffer."
+    },
+    "CWE-843": {
+      "name": "Access of Resource Using Incompatible Type",
+      "description": "The product allocates or initializes a resource such as a pointer, object, or variable using one type, but it later accesses that resource using a type that is incompatible with the original type."
+    },
+    "CWE-908": {
+      "name": "Use of Uninitialized Resource",
+      "description": "The product uses or accesses a resource that has not been initialized."
+    }
+  }
+}

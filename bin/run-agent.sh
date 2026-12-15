@@ -361,24 +361,22 @@ post_bot_comment() {
 }
 
 # =====================================================================
-# Antares Detector (Foundry Detector stage). Runs Cisco Foundation AI's
-# Antares-1B locally to localize candidate vulnerable file(s) for an
-# issue/PR, seeded by the Cartographer security overlay. ADVISORY and
-# FAIL-OPEN: it never blocks triage — any failure is a silent no-op.
+# Antares Detector (Foundry Detector stage) on a pull request, run the way
+# the model card describes: bin/antares-pr.py runs it once per vulnerability
+# class, each given only that CWE's description, on the PR's Cartographer
+# scope (the changed code files plus the callers and callees within two
+# calls, under 10 MB). Antares runs on pull requests only: issues carry no
+# code change. ADVISORY and FAIL-OPEN.
 #
-# Side effects: writes the dashboard feed (antares-latest.json) + a per-issue
-# cache (data/antares/issue-<N>.json) that the implement-fix pass consumes;
-# records a "detect" action. A GitHub advisory comment is posted only for a
-# localized finding the run was seeded with a CWE for (the issue named one);
-# a finding from a generic (unseeded) run stays in the cache, dashboard and
-# action log, and is commented only if the Validator confirms it.
+# The harness chooses the classes, so results stay 'localized' and are never
+# commented on their own; the Validator posts a file it confirms. Writes the
+# per-PR cache (data/antares/issue-<N>.json) and the dashboard feed, and
+# records a "detect" action.
 #
-# Args: NUMBER TITLE CONTEXT_TEXT TOKEN REPO_DIR [KIND]
-#   REPO_DIR — the checkout to explore (main workspace for issues, a PR-head
-#              worktree for PRs). KIND is "issue" (default) or "pr", label only.
+# Args: NUMBER WORKTREE DIFF_FILE [KIND] [FIRST_CWE]
 # =====================================================================
-# Post the Antares advisory comment for a per-issue cache and mark the cache
-# commented, so the Detector and the Validator never both post it.
+# Post the Antares advisory comment for a per-PR cache and mark the cache
+# commented, so it is posted once.
 # Args: NUMBER TOKEN CACHE NOTE  (NOTE: extra line, e.g. the Validator result)
 post_antares_comment() {
     local number="$1" token="$2" cache="$3" note="$4"
@@ -388,7 +386,7 @@ post_antares_comment() {
     cwe=$(jq -r '.cwe // ""' "$cache" 2>/dev/null || echo "")
     files_md=$(jq -r '. as $r | ($r.candidates // [])[] | "- `" + . + "`" + ((($r.candidate_reasons // {})[.] // "") | if . == "" then "" else " — " + . end)' "$cache" 2>/dev/null || echo "")
     rationale=$(jq -r '.rationale // ""' "$cache" 2>/dev/null || echo "")
-    comment_body=$(printf '**Antares Detector — candidate vulnerable file(s)**%s\n\n%s\n\n%s%s\n\n<sub>Localized by Cisco Foundation AI **Antares-1B** running locally in the AetherClaude sandbox, seeded by the Cartographer security map. Advisory only — please verify before acting.</sub>' \
+    comment_body=$(printf '**Antares Detector — candidate vulnerable file(s)**%s\n\n%s\n\n%s%s\n\n<sub>Localized by Cisco Foundation AI **Antares-1B** running locally in the AetherClaude sandbox on the Cartographer scope of this PR, one run per vulnerability class. Advisory only — please verify before acting.</sub>' \
         "${cwe:+ (${cwe})}" "$files_md" "$rationale" "${note:+$'\n\n'$note}")
     payload=$(jq -n --arg b "$comment_body" '{body:$b}')
     post_bot_comment "/repos/${REPO}/issues/${number}/comments" "$token" "$payload" issue_comment > /dev/null 2>&1 || return 0
@@ -397,90 +395,31 @@ post_antares_comment() {
     fi
 }
 
-run_antares_detector() {
-    local number="$1" title="$2" context_text="$3" token="$4" repo_dir="$5" kind="${6:-issue}"
-    local overlay_file="${7:-}" focus_cwe="${8:-}"
-    local detector="/Users/aetherclaude/bin/antares-detector.py"
-    [ -x "$detector" ] || return 0
-    [ -d "$repo_dir" ] || return 0
-
-    # Seed CWE: an explicit CWE-N in the text wins; otherwise generic mode
-    # (the model localizes any vulnerability it can find). Per the operator
-    # decision, the Detector fires on EVERY issue/PR — no security-signal gate.
-    local cwe="" cwe_source="named"
-    cwe=$(printf '%s\n%s' "$title" "$context_text" | grep -oiE 'CWE-[0-9]+' | head -1 | tr '[:lower:]' '[:upper:]')
-    # A CWE the harness inferred from the changed code (FOCUS_CWE) aims the
-    # model but is not the report naming one: the detector keeps that run's
-    # verdict 'localized', so it is never commented unless the Validator
-    # confirms it.
-    if [ -z "$cwe" ] && [ -n "$focus_cwe" ]; then
-        cwe="$focus_cwe"; cwe_source="inferred"
-    fi
-
-    # Model server must be up; otherwise no-op (fail-open, no wasted time).
+run_antares_pr() {
+    local number="$1" repo_dir="$2" diff_file="$3" kind="${4:-pr}" first_cwe="${5:-}"
+    local runner="/Users/aetherclaude/bin/antares-pr.py"
+    [ -f "$runner" ] && [ -d "$repo_dir" ] && [ -s "$diff_file" ] || return 0
     curl -sf -o /dev/null --max-time 3 http://127.0.0.1:11434/api/tags 2>/dev/null || {
-        log "ANTARES: model server down — skipping detector for ${kind} #${number}"
+        log "ANTARES: model server down — skipping ${kind} #${number}"
         return 0
     }
-
     local cache_dir="/Users/aetherclaude/data/antares"
     mkdir -p "$cache_dir" 2>/dev/null || true
-    local out_latest="/Users/aetherclaude/logs/antares-latest.json"
-    local out_issue="${cache_dir}/issue-${number}.json"
-
-    local seeded=""
-    [ -n "$overlay_file" ] && [ -s "$overlay_file" ] && seeded=", seeded with PR candidates"
-    log "ANTARES: localizing for ${kind} #${number}${cwe:+ (${cwe}, ${cwe_source})}${seeded}"
-    record_action "$number" "detect" "detect" "started" "${cwe:-generic}${cwe:+ (${cwe_source})}${seeded}"
-
-    local ctx
-    ctx=$(printf '%s\n\n%s' "$title" "$context_text" | head -c 3500)
-
-    # The detector has its own hard per-command + overall timeouts and always
-    # prints JSON (even fail-open), so `|| true` is belt-and-suspenders.
-    local det_args=(--repo "$repo_dir" --context "$ctx" --issue "$number" --out "$out_latest")
-    [ -n "$cwe" ] && det_args+=(--cwe "$cwe" --cwe-source "$cwe_source")
-    [ -n "$seeded" ] && det_args+=(--overlay-file "$overlay_file")
-    /usr/bin/python3 "$detector" "${det_args[@]}" > "$out_issue" 2>/dev/null || true
-
-    [ -s "$out_issue" ] || {
+    local out="${cache_dir}/issue-${number}.json"
+    log "ANTARES: ${kind} #${number} — class sweep on the PR scope${first_cwe:+, ${first_cwe} first}"
+    record_action "$number" "detect" "detect" "started" "class sweep${first_cwe:+, ${first_cwe} first}"
+    /usr/bin/python3 "$runner" --repo "$repo_dir" --diff "$diff_file" --pr "$number" \
+        --out "$out" --latest /Users/aetherclaude/logs/antares-latest.json \
+        ${first_cwe:+--first-cwe "$first_cwe"} > /dev/null 2>&1 || true
+    [ -s "$out" ] || {
         record_action "$number" "detect" "error" "failure" "no detector output"
         return 0
     }
-
-    local verdict cands
-    verdict=$(jq -r '.verdict // "error"' "$out_issue" 2>/dev/null || echo error)
-    cands=$(jq -r '(.candidates // []) | join(", ")' "$out_issue" 2>/dev/null || echo "")
-
-    if [ "$verdict" = "vulnerable" ] && [ -n "$cands" ]; then
-        local rationale
-        rationale=$(jq -r '.rationale // ""' "$out_issue" 2>/dev/null || echo "")
-
-        # Structural gate: the public advisory comment only posts when the
-        # rationale names an actual vulnerability class. The model's system
-        # prompt requires this, but a 1B can drift — and "the flicker is
-        # caused by waterfall.cpp" must never go out labeled as a candidate
-        # vulnerability. Gated findings still land in the per-issue cache,
-        # the dashboard feed, and the action log — only the comment is held.
-        if ! printf '%s' "${cwe} ${rationale}" | grep -qiE \
-            'CWE-[0-9]+|overflow|out.of.bounds|use.after.free|double.free|injection|traversal|format.string|deserial|unvalidated|untrusted|memory.safety|race.condition'; then
-            record_action "$number" "detect" "gated" "success" "rationale names no vuln class: ${rationale:0:120}"
-            log "ANTARES: ${kind} #${number} gated — rationale names no vulnerability class (no comment)"
-            return 0
-        fi
-
-        post_antares_comment "$number" "$token" "$out_issue" ""
-        record_action "$number" "detect" "vulnerable" "success" "$cands"
-        log "ANTARES: ${kind} #${number} vulnerable — ${cands}"
-    elif [ "$verdict" = "localized" ] && [ -n "$cands" ]; then
-        # No CWE named: the files the issue's code lives in, a hint for the
-        # fixer and the Validator, never a public comment on its own.
-        record_action "$number" "detect" "localized" "success" "$cands"
-        log "ANTARES: ${kind} #${number} localized — ${cands} (${cwe:+inferred focus ${cwe}, }no CWE named, no comment)"
-    else
-        record_action "$number" "detect" "$verdict" "success" "no candidates"
-        log "ANTARES: ${kind} #${number} verdict=${verdict} (no comment)"
-    fi
+    local verdict summary
+    verdict=$(jq -r '.verdict // "error"' "$out" 2>/dev/null || echo error)
+    summary=$(jq -r '"scope \(.scope_files // 0) files; " + ([(.classes // [])[] | "\(.cwe)=\(.verdict)"] | join(" ")) + (if (.candidates // []) != [] then "; candidates: " + ((.candidates)[:5] | join(", ")) else "" end)' "$out" 2>/dev/null)
+    record_action "$number" "detect" "$verdict" "$([ "$verdict" = error ] && echo failure || echo success)" "${summary:0:500}"
+    log "ANTARES: ${kind} #${number} ${verdict} — ${summary:0:300} (not commented unless the Validator confirms)"
     return 0
 }
 
@@ -1602,15 +1541,11 @@ list_pr_files for the remainder before commenting on anything below this point]"
 
     # Antares Detector on the same PR-HEAD worktree (advisory + fail-open),
     # then the Validator against that same checkout (before it's removed).
-    # Seeded with Cartographer's PR candidates (focused on the inferred CWE
-    # when the blast radius is in the top quartile).
+    # Antares on the PR's Cartographer scope, one run per class; the CWE the
+    # changed functions imply goes first when the blast radius is in the top
+    # quartile. Then the Validator against the same checkout.
     if [ "$have_pr_worktree" = 1 ]; then
-        /usr/bin/python3 /Users/aetherclaude/bin/codegraph-cartographer.py \
-            --pr-candidates "$pr_tmp/diff" ${risk_cwe:+--cwe "$risk_cwe"} \
-            > "$pr_tmp/candidates.md" 2>/dev/null || : > "$pr_tmp/candidates.md"
-        run_antares_detector "$pr_number" "$pr_title" \
-            "$(printf 'Changed files in this PR:\n%s' "$pr_files")" \
-            "$token" "$pr_worktree" pr "$pr_tmp/candidates.md" "$risk_cwe" || true
+        run_antares_pr "$pr_number" "$pr_worktree" "$pr_tmp/diff" pr "$risk_cwe" || true
         run_validator "$pr_number" "$pr_worktree" "$token" || true
         git -C "$WORKSPACE" worktree remove "$pr_worktree" --force 2>/dev/null || true
     fi
@@ -1794,11 +1729,7 @@ print('yes' if row else '')
                 local ci_tmp
                 ci_tmp=$(mktemp -d -t pr-ci.XXXXXX)
                 pr_diff_to_file "$ci_worktree" "$ci_tmp/diff"
-                /usr/bin/python3 /Users/aetherclaude/bin/codegraph-cartographer.py \
-                    --pr-candidates "$ci_tmp/diff" > "$ci_tmp/candidates.md" 2>/dev/null || true
-                run_antares_detector "$pr_number" "$pr_title" \
-                    "$(printf 'CI failure on this PR:\n%s' "$ci_context")" \
-                    "$token" "$ci_worktree" ci "$ci_tmp/candidates.md" || true
+                run_antares_pr "$pr_number" "$ci_worktree" "$ci_tmp/diff" ci || true
                 rm -rf "$ci_tmp"
                 git -C "$WORKSPACE" worktree remove "$ci_worktree" --force 2>/dev/null || true
             else
@@ -2353,17 +2284,6 @@ skill_process_issues() {
             # gets a footnote on the comment, not a state regression.
             check_citations "$number" "$token" || true
 
-            # Antares Detector (Foundry Detector stage) — localize candidate
-            # vulnerable file(s) for this issue and cache them for a later
-            # implement pass. Advisory + fail-open; runs after triage so it
-            # never delays the first response.
-            run_antares_detector "$number" "$title" \
-                "$(printf '%s\n\n%s' "$issue_body" "$issue_comments")" \
-                "$token" "$WORKSPACE" issue || true
-            # Foundry Validator: confirm/refute the Detector's candidate by
-            # running the real code under ASan/UBSan (registry-gated, fail-open).
-            run_validator "$number" "$WORKSPACE" "$token" || true
-
             # Check if we asked questions (look for ? in our comment).
             # `|| true` on the bare assignment is critical: this fetches
             # from the GitHub API right after the citation-check PATCH,
@@ -2650,29 +2570,6 @@ work that is already merged."
             local repo_pack
             repo_pack=$(/usr/bin/python3 /Users/aetherclaude/bin/codegraph-cartographer.py --implement-context 2>/dev/null || true)
 
-            # Antares Detector candidates from the triage pass (if any). The
-            # cache is written by run_antares_detector; feed the localized
-            # file(s) + rationale into the fixer as a starting point.
-            local detector_candidates=""
-            local ant_cache="/Users/aetherclaude/data/antares/issue-${number}.json"
-            local ant_verdict=""
-            [ -s "$ant_cache" ] && ant_verdict=$(jq -r '.verdict // ""' "$ant_cache" 2>/dev/null)
-            if [ "$ant_verdict" = "vulnerable" ] || [ "$ant_verdict" = "localized" ]; then
-                local ant_files ant_why ant_val ant_head
-                ant_files=$(jq -r '(.candidates // [])[] | "- " + .' "$ant_cache" 2>/dev/null || echo "")
-                ant_why=$(jq -r '.rationale // ""' "$ant_cache" 2>/dev/null || echo "")
-                # Validator verdict, if the finding was exercised under ASan/UBSan.
-                ant_val=$(jq -r 'if .validation then "\nFoundry Validator ran the real code under ASan/UBSan on " + (.validation.file // "?") + ": verdict " + (.validation.verdict // "?") + " (CONFIRMED = a sanitizer reproduced the bug; UNCONFIRMED = it did not reproduce — treat the candidate with more skepticism)." else "" end' "$ant_cache" 2>/dev/null || echo "")
-                if [ "$ant_verdict" = "localized" ]; then
-                    ant_head='Antares Detector — file(s) where the code this issue concerns likely lives (a starting point, not a vulnerability finding; confirm before editing):'
-                else
-                    ant_head='Antares Detector — candidate vulnerable file(s) localized for this issue (a lead, not gospel; confirm before editing):'
-                fi
-                if [ -n "$ant_files" ]; then
-                    detector_candidates=$(printf '%s\n%s\n\n%s%s' "$ant_head" "$ant_files" "$ant_why" "$ant_val")
-                fi
-            fi
-
             local skill_template
             skill_template=$(load_skill "implement-fix")
             # Shift-left CodeGuard: inject the three always-apply secure-by-default
@@ -2692,7 +2589,7 @@ work that is already merged."
                 codeguard_rules=$(printf 'Cisco **CodeGuard** secure-by-default rules are ACTIVE — apply them while writing the fix; do not introduce patterns they forbid. These ALWAYS apply:\n\n%s\n\n%s\n\n%s\n\nFor the C/C++ you touch, this rule also applies:\n\n%s\n\nWhen the fix touches input parsing, authentication, authorization, file handling, logging or stored data, read and follow the matching rule under `%s/` before writing: input-validation-injection.md, authentication-mfa.md, authorization-access-control.md, file-handling-and-uploads.md, logging.md, data-storage.md. When you apply a rule, note it briefly in the PR body (e.g. "CodeGuard: snprintf per write-memory-safe-systems-code").' "$(cat "$cg_dir/hardcoded-credentials.md")" "$(cat "$cg_dir/crypto-algorithms.md")" "$(cat "$cg_dir/digital-certificates.md" 2>/dev/null)" "$(cat "$cg_dir/write-memory-safe-systems-code.md" 2>/dev/null)" "$cg_full")
             fi
             local prompt
-            prompt=$(render_skill "$skill_template" "ISSUE_NUMBER" "$number" "ISSUE_TITLE" "$title" "ISSUE_BODY" "$issue_body" "ISSUE_COMMENTS" "$issue_comments" "ATTACHMENTS" "$attachments_section" "RETRY_CONTEXT" "$retry_context" "REPO_PACK" "$repo_pack" "DETECTOR_CANDIDATES" "$detector_candidates" "BRANCH" "$branch" "WORKSPACE" "$WORKTREE")
+            prompt=$(render_skill "$skill_template" "ISSUE_NUMBER" "$number" "ISSUE_TITLE" "$title" "ISSUE_BODY" "$issue_body" "ISSUE_COMMENTS" "$issue_comments" "ATTACHMENTS" "$attachments_section" "RETRY_CONTEXT" "$retry_context" "REPO_PACK" "$repo_pack" "BRANCH" "$branch" "WORKSPACE" "$WORKTREE")
 
             record_action "$number" "implement" "implement" "started"
             log "Running Claude Code for issue #${number}"

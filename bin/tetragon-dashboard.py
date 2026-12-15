@@ -7464,7 +7464,7 @@ let h='<p style="color:#8598b4;margin-bottom:12px">Cisco Foundation AI <strong>A
 const loc=verdict==='localized',sev=cands>0&&!loc?'HIGH':'SAFE';
 h+=`<div class="modal-finding ${sev}"><span class="sev ${sev}">${cands>0&&!loc?'CANDIDATES':antVerdictLabel(verdict)}</span> latest run${lastIssue?` (#${esc(String(lastIssue))})`:''}: ${cands} candidate file${cands===1?'':'s'}</div>`;
 h+=`<div id="antares-list" style="margin-top:12px"><p style="color:#8598b4">Loading detector findings…</p></div>`;
-h+=`<div class="detail" style="margin-top:12px;color:#8598b4">Model served locally via Ollama (loopback) · sandboxed allowlist-jail loop (bin/antares-detector.py) · seeded by the <a href="/cartographer" target="_blank" style="color:#5de3ff;text-decoration:none">Cartographer</a> --cwe overlay</div>`;
+h+=`<div class="detail" style="margin-top:12px;color:#8598b4">Model served locally via Ollama (loopback) · sandboxed allowlist-jail loop (bin/antares-detector.py) · pull requests only, one run per CWE class on the <a href="/cartographer" target="_blank" style="color:#5de3ff;text-decoration:none">Cartographer</a> PR scope</div>`;
 document.getElementById('modal-title').textContent='Antares Detector — Vulnerability Localization';
 document.getElementById('modal-body').innerHTML=h;
 document.getElementById('modal').classList.add('show');

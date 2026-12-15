@@ -121,6 +121,19 @@ def _named(conn, names):
     return ids
 
 
+def changed_paths(diff_text):
+    """Every path the diff leaves in the head (new side), in order, deduped."""
+    out = []
+    for line in diff_text.splitlines():
+        if line.startswith('+++ '):
+            p = line[4:].strip()
+            if p != '/dev/null':
+                p = p[2:] if p.startswith('b/') else p
+                if p not in out:
+                    out.append(p)
+    return out
+
+
 def _minimal(overlapping):
     """Drop any span that contains another overlapping span (a class around
     the method that actually changed)."""

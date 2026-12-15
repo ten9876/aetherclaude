@@ -19,6 +19,16 @@ only the repo's tracked regular files (no symlinks, no submodules, no
 repo text cannot pose as agent protocol. The harness itself runs as uid 965
 behind the pf firewall as defense in depth.
 
+PROMPT: by default the model card's own wording. Its system prompt, and a
+user message of "Vulnerability to locate:" with the CWE's id, MITRE name and
+MITRE description (config/antares/cwe-descriptions.json), and nothing else:
+no report text, file hints or Cartographer map, since the model was trained
+on that input alone. The card has no mode without a CWE, so a run without
+one is 'skipped'. The card mounts the repository at /workspace/repo/; paths
+under it in a command, an output or a submission map to the snapshot root.
+--prompt legacy keeps the earlier harness prompt (context, overlay and a
+CWE-less mode) for the eval's older arms.
+
 PROMPT FORMAT: the conversation is rendered with the model's own Granite
 chat template (tools listed in a <tools> block, tool calls as <tool_call>
 JSON, sandbox output as a user <tool_response>, generation primed with
@@ -215,6 +225,47 @@ TOOLS = [
         'parameters': {'type': 'object', 'properties': {}, 'required': []}}},
 ]
 
+# The model card's system prompt, verbatim (huggingface.co/fdtn-ai/antares-1b).
+CARD_SYSTEM_PROMPT = (
+    'You are a security vulnerability localization agent.\n'
+    'You have access to a terminal with the repository mounted at /workspace/repo/.\n'
+    'Use shell commands (grep, find, cat, etc.) to explore the codebase and identify\n'
+    'files that contain the reported vulnerability. When confident, submit your findings.')
+CARD_MOUNT = '/workspace/repo'
+_CWE_CATALOG_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..',
+                                 'config', 'antares', 'cwe-descriptions.json')
+
+
+def _load_cwe_catalog(path=_CWE_CATALOG_PATH):
+    try:
+        with open(path) as fh:
+            return json.load(fh).get('cwe', {})
+    except (OSError, ValueError):
+        return {}
+
+
+CWE_CATALOG = _load_cwe_catalog()
+
+
+def card_cwe_description(cwe):
+    """'CWE-N: Name. Description', as the card's example builds it; the
+    harness's short name when the catalog lacks the CWE."""
+    ent = CWE_CATALOG.get(cwe)
+    if ent:
+        return f"{cwe}: {ent['name']}. {ent['description']}"
+    return f"{cwe}: {CWE_DESCRIPTIONS.get(cwe, cwe)}."
+
+
+_MOUNT_RE = re.compile(re.escape(CARD_MOUNT) + r'(?=/|\s|$|["\'=:,])')
+
+
+def map_card_paths(cmd):
+    """The card's mount path to the snapshot root: commands run from the
+    root, so /workspace/repo/x becomes ./x and /workspace/repo becomes '.'.
+    Validation then sees ordinary relative paths."""
+    return _MOUNT_RE.sub('.', cmd)
+
+
 SYSTEM_TEMPLATE = (
     'You are Antares, a security agent that localizes vulnerabilities in source code.\n'
     'You receive a CWE identifier and description, then explore a read-only repository '
@@ -277,7 +328,10 @@ def render_prompt(messages, tools=TOOLS):
     return ''.join(out)
 
 
-def build_messages(cwe, context, overlay, max_calls):
+def build_messages(cwe, context, overlay, max_calls, prompt='legacy'):
+    if prompt == 'card':
+        return [{'role': 'system', 'content': CARD_SYSTEM_PROMPT},
+                {'role': 'user', 'content': 'Vulnerability to locate:\n' + card_cwe_description(cwe)}]
     task, desc = (cwe, CWE_DESCRIPTIONS.get(cwe, cwe)) if cwe else GENERIC_TASK
     system = SYSTEM_TEMPLATE.format(max_calls=max_calls, cwe=task, cwe_description=desc)
     if cwe:
@@ -648,17 +702,20 @@ def _sweep_stale_snapshots(base, now=None):
             pass
 
 
-def materialize_snapshot(repo, base=None):
+def materialize_snapshot(repo, base=None, only=None):
     """Build the tree the model explores: every tracked regular file of
-    repo, hardlinked (copied across volumes) into a fresh directory. Entries
-    that are not regular files on disk, and paths that are absolute or climb
-    with '..', are skipped. Returns the snapshot path; the caller removes it."""
+    repo (only those in `only`, a set of repo-relative paths, when given),
+    hardlinked (copied across volumes) into a fresh directory. Entries that
+    are not regular files on disk, and paths that are absolute or climb with
+    '..', are skipped. Returns the snapshot path; the caller removes it."""
     base = base or SNAPSHOT_DIR
     os.makedirs(base, mode=0o700, exist_ok=True)
     _sweep_stale_snapshots(base)
     snap = tempfile.mkdtemp(prefix=SNAPSHOT_PREFIX, dir=base)
     try:
         for rel in _tracked_regular_files(repo):
+            if only is not None and rel not in only:
+                continue
             parts = rel.split('/')
             if rel.startswith('/') or '..' in parts or '' in parts:
                 continue
@@ -911,7 +968,10 @@ def existing_candidates(paths, reasons, files):
     not a file (an invented path) is returned as dropped."""
     kept, kept_reasons, dropped = [], {}, []
     for raw in paths:
-        p = raw.strip().lstrip('./') if raw.strip().startswith('./') else raw.strip()
+        p = raw.strip()
+        if p.startswith(CARD_MOUNT + '/'):
+            p = p[len(CARD_MOUNT) + 1:]
+        p = p.lstrip('./') if p.startswith('./') else p
         if p not in files and ':' in p:
             p = p.split(':', 1)[0]
         if p in files:
@@ -928,21 +988,31 @@ def _tool(text):
     return {'role': 'tool', 'content': text}
 
 
-def localize(repo, cwe, context, max_commands, overlay=None, cwe_source='named'):
+def localize(repo, cwe, context, max_commands, overlay=None, cwe_source='named',
+             prompt='card'):
     """Run the agentic loop. Returns a verdict dict (fail-open).
 
     overlay replaces the Cartographer's --cwe slice when given (a PR's
     candidate files). cwe_source 'inferred' means the harness chose the CWE
     from the code, not the report: the model still searches for it, but the
-    verdict stays 'localized', as for a run without a CWE.
+    verdict stays 'localized', as for a run without a CWE. prompt 'card' (the
+    default) uses the model card's input alone and needs a CWE; 'legacy'
+    adds context and the overlay.
     """
     started = time.time()
     result = {'verdict': 'error', 'candidates': [], 'commands_used': 0,
               'cwe': cwe, 'cwe_source': cwe_source if cwe else '', 'transcript': [],
               'duplicates_suppressed': 0, 'degenerate_rejections': 0,
-              'forced_submission': False}
-    messages = build_messages(cwe, context,
-                              overlay if overlay else cartographer_slice(cwe), max_commands)
+              'forced_submission': False, 'prompt': prompt}
+    if prompt == 'card' and not cwe:
+        result.update(verdict='skipped', note='the model card prompt needs a CWE')
+        return result
+    if prompt == 'card':
+        messages = build_messages(cwe, '', '', max_commands, 'card')
+    else:
+        messages = build_messages(cwe, context,
+                                  overlay if overlay else cartographer_slice(cwe), max_commands)
+    snap_root = os.path.realpath(repo)
     files = snapshot_files(repo)
     inspected, hits = set(), set()
     history = {}                 # command -> (turn, exit, output)
@@ -1041,10 +1111,13 @@ def localize(repo, cwe, context, max_commands, overlay=None, cwe_source='named')
             messages.append(_tool(body))
             continue
         dup_run = 0
-        rc, out = run_command_ex(cmd, repo, max_chars)
+        run_cmd = map_card_paths(cmd) if prompt == 'card' else cmd
+        rc, out = run_command_ex(run_cmd, repo, max_chars)
+        if prompt == 'card':
+            out = out.replace(snap_root, CARD_MOUNT)
         result['commands_used'] += 1
         history[cmd] = (result['commands_used'], rc, out)
-        note_command(cmd, out, files, inspected, hits)
+        note_command(run_cmd, out, files, inspected, hits)
         result['transcript'].append({'command': cmd, 'exit': rc, 'response': out[:500]})
         body = f'exit={rc}\n{out}'
         if hits - inspected:
@@ -1074,6 +1147,11 @@ def main():
                     help='Seed text to use instead of the Cartographer --cwe slice.')
     ap.add_argument('--cwe-source', choices=('named', 'inferred'), default='named',
                     help='inferred: the CWE came from the code, so the verdict stays localized.')
+    ap.add_argument('--prompt', choices=('card', 'legacy'), default='card',
+                    help="card: the model card's prompt, CWE only (default); legacy: the "
+                         'earlier harness prompt with context and overlay.')
+    ap.add_argument('--scope-file', default='',
+                    help='Only these repo-relative paths (one per line) go into the snapshot.')
     ap.add_argument('--max-commands', type=int, default=15)
     ap.add_argument('--out', default='', help='Write verdict json to this path too.')
     args = ap.parse_args()
@@ -1085,7 +1163,11 @@ def main():
 
     snap = None
     try:
-        snap = materialize_snapshot(os.path.realpath(args.repo))
+        only = None
+        if args.scope_file:
+            with open(args.scope_file, errors='replace') as f:
+                only = {l.strip() for l in f if l.strip()}
+        snap = materialize_snapshot(os.path.realpath(args.repo), only=only)
         overlay = ''
         if args.overlay_file:
             try:
@@ -1094,7 +1176,9 @@ def main():
             except OSError:
                 overlay = ''
         res = localize(snap, args.cwe.strip(), args.context, args.max_commands,
-                       overlay or None, args.cwe_source)
+                       overlay or None, args.cwe_source, args.prompt)
+        if only is not None:
+            res['scope_files'] = len(only)
     except Exception as e:
         # Absolute backstop: the Detector is advisory and must never break
         # triage, so any unexpected failure becomes an empty fail-open verdict.

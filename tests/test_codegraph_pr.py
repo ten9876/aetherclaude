@@ -241,15 +241,93 @@ def main():
     real_gen, real_slice = det.generate, det.cartographer_slice
     det.generate, det.cartographer_slice = fake, (lambda cwe: 'REPO-WIDE SLICE')
     try:
-        inf = det.localize(repo, 'CWE-787', 'PR text', 15, 'PR SEED TEXT', 'inferred')
-        named = det.localize(repo, 'CWE-787', 'PR text', 15)
+        inf = det.localize(repo, 'CWE-787', 'PR text', 15, 'PR SEED TEXT', 'inferred', 'legacy')
+        named = det.localize(repo, 'CWE-787', 'PR text', 15, prompt='legacy')
     finally:
         det.generate, det.cartographer_slice = real_gen, real_slice
     check('an inferred CWE keeps the verdict localized', inf['verdict'] == 'localized'
           and inf['cwe_source'] == 'inferred', str({k: inf.get(k) for k in ('verdict', 'cwe_source')}))
     check('a named CWE still yields vulnerable', named['verdict'] == 'vulnerable', named['verdict'])
-    check('the overlay replaces the repo-wide slice', 'PR SEED TEXT' in prompts[0]
+    check('legacy prompt: the overlay replaces the repo-wide slice', 'PR SEED TEXT' in prompts[0]
           and 'REPO-WIDE SLICE' not in prompts[0] and 'REPO-WIDE SLICE' in prompts[-1])
+
+    print('Detector: model card prompt')
+    msgs = det.build_messages('CWE-787', 'PR text', 'MAP', 15, 'card')
+    check('the system prompt is the card text', msgs[0]['content'] == det.CARD_SYSTEM_PROMPT)
+    check('the user message is the CWE description alone',
+          msgs[1]['content'].startswith('Vulnerability to locate:\nCWE-787: Out-of-bounds Write. The product writes data')
+          and 'PR text' not in msgs[1]['content'] and 'MAP' not in msgs[1]['content'], msgs[1]['content'][:120])
+    calls = []
+
+    def script(replies):
+        def gen(prompt, timeout=None):
+            calls.append(prompt)
+            return replies.pop(0) if replies else submit
+        return gen
+    tc = lambda name, **a: '<tool_call>\n' + json.dumps({'name': name, 'arguments': a}) + '\n</tool_call>'
+    real_gen = det.generate
+    det.generate = script([])
+    try:
+        sk = det.localize(repo, '', 'PR text', 15)
+    finally:
+        det.generate = real_gen
+    check('card prompt without a CWE: skipped, model not called', sk['verdict'] == 'skipped' and not calls,
+          str(sk.get('verdict')))
+    det.generate = script([tc('terminal', command='cat /workspace/repo/src/a.cpp'),
+                           tc('terminal', command='pwd'),
+                           tc('submit_vulnerable_files', ranked_files=['/workspace/repo/src/a.cpp'])])
+    try:
+        res = det.localize(repo, 'CWE-787', '', 15)
+    finally:
+        det.generate = real_gen
+    outs = [t.get('response', '') for t in res['transcript']]
+    check('a /workspace/repo path runs against the snapshot', 'memcpy' in outs[0], outs[0][:80])
+    check('outputs show /workspace/repo, not the snapshot path', outs[1].strip() == '/workspace/repo', outs[1])
+    check('a /workspace/repo submission maps to a repo path',
+          res['candidates'] == ['src/a.cpp'] and res['verdict'] == 'vulnerable', str(res.get('candidates')))
+
+    print('Detector: scoped snapshot')
+    with open(os.path.join(repo, 'src', 'b.cpp'), 'w') as f:
+        f.write('int b;\n')
+    snap = det.materialize_snapshot(repo, base=tempfile.mkdtemp(), only={'src/a.cpp'})
+    got = sorted(os.path.relpath(os.path.join(dp, f), snap) for dp, _, fs in os.walk(snap) for f in fs)
+    check('only the scoped files are in the snapshot', got == ['src/a.cpp'], str(got))
+
+    print('Cartographer --pr-scope')
+    wt = tempfile.mkdtemp()
+    sizes = {'src/core/Parser.cpp': 4000, 'src/core/Parser.h': 1000, 'src/models/Radio.h': 500,
+             'src/models/Radio.cpp': 3000, 'src/gui/MainWindow.h': 500, 'src/gui/MainWindow.cpp': 9000,
+             'src/App.h': 100}
+    for rel, n in sizes.items():
+        os.makedirs(os.path.dirname(os.path.join(wt, rel)), exist_ok=True)
+        with open(os.path.join(wt, rel), 'w') as f:
+            f.write('x' * n)
+    scope, total = carto.pr_scope(cg, PARSE, wt, max_bytes=10 ** 6)
+    check('changed file and its header come first', scope[:2] == ['src/core/Parser.cpp', 'src/core/Parser.h'],
+          str(scope))
+    check('callers within 2 calls come with their .cpp', 'src/models/Radio.cpp' in scope
+          and 'src/gui/MainWindow.cpp' in scope and 'src/App.h' not in scope, str(scope))
+    check('the byte total is reported', total == sum(sizes[f] for f in scope), str(total))
+    small, small_total = carto.pr_scope(cg, PARSE, wt, max_bytes=9000)
+    check('the byte cap holds', small_total <= 9000 and 'src/gui/MainWindow.cpp' not in small, str(small))
+
+    print('antares-pr: combining class runs')
+    apr = load('antares_pr', 'antares-pr.py')
+    check('the inferred CWE goes first', apr.class_order(['CWE-416', 'CWE-787', 'CWE-20'], 'CWE-787')
+          == ['CWE-787', 'CWE-416', 'CWE-20'])
+    comb = apr.combine({
+        'CWE-416': {'verdict': 'localized', 'candidates': ['a.cpp', 'b.cpp']},
+        'CWE-787': {'verdict': 'localized', 'candidates': ['b.cpp']},
+        'CWE-20': {'verdict': 'no_candidates', 'candidates': []}})
+    check('files named by more classes rank first', comb['candidates'] == ['b.cpp', 'a.cpp'], str(comb['candidates']))
+    check('reasons name the classes', comb['candidate_reasons']['b.cpp'] == 'named for CWE-416, CWE-787',
+          str(comb['candidate_reasons']))
+    check('verdict localized, source inferred, top class', comb['verdict'] == 'localized'
+          and comb['cwe_source'] == 'inferred' and comb['cwe'] == 'CWE-416', str(comb))
+    none = apr.combine({'CWE-416': {'verdict': 'clean', 'candidates': []},
+                        'CWE-787': {'verdict': 'clean', 'candidates': []}})
+    check('all classes clean: clean', none['verdict'] == 'clean' and none['candidates'] == [])
+    check('all classes errored: error', apr.combine({'CWE-416': {'verdict': 'error'}})['verdict'] == 'error')
 
     if _FAILED:
         print(f"\n{len(_FAILED)} failure(s): {', '.join(_FAILED)}")
