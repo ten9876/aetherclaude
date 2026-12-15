@@ -787,6 +787,13 @@ run_claude() {
         # (com.aetherclaude.otelcol), which drops account identifiers and sends
         # it on to Splunk Observability Cloud. The run's trace ID and lock key
         # ride along as resource attributes.
+        #
+        # The DefenseClaw installer writes CLAUDE_CODE_ENABLE_TELEMETRY=0 and
+        # OTEL_*_EXPORTER=none into ~/.claude/settings.json, and settings env
+        # beats the process environment. --settings outranks user settings, so
+        # the switches that turn the export on go there; the content switches
+        # (OTEL_LOG_*) stay off as DefenseClaw set them.
+        local telemetry_settings='{"env":{"CLAUDE_CODE_ENABLE_TELEMETRY":"1","CLAUDE_CODE_ENHANCED_TELEMETRY_BETA":"1","OTEL_METRICS_EXPORTER":"otlp","OTEL_TRACES_EXPORTER":"otlp","OTEL_LOGS_EXPORTER":"none"}}'
         env \
             ${env_strip[@]+"${env_strip[@]}"} \
             -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
@@ -803,6 +810,7 @@ run_claude() {
                 --effort medium \
                 --session-id "$claude_session_id" \
                 --setting-sources user \
+                --settings "$telemetry_settings" \
                 --strict-mcp-config \
                 --permission-mode bypassPermissions \
                 --allowedTools "$allowed_tools" \

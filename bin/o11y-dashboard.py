@@ -5,6 +5,7 @@ Observability Cloud from the chart specs below.
 Runs on an operator machine with an API-scope access token, never on the
 agent host. Idempotent: the dashboard group, the dashboard and each chart are
 found by name and updated in place; charts dropped from the spec are deleted.
+The detectors below are created or updated the same way, without notifications.
 
   o11y-dashboard.py                      # create or update
   o11y-dashboard.py --dry-run            # print the layout only
@@ -201,6 +202,45 @@ ROWS = [
 ]
 
 
+# Detectors: alerts shown in Splunk's Alerts page. No notification targets —
+# add them in the UI or here when wanted. Found by name, like the charts.
+# The silence detectors watch one aggregated series: every gateway restart starts
+# a new series (new service.instance.id) and leaves the old one silent.
+_NOT_REPORTING = "from signalfx.detectors.not_reporting import not_reporting\n"
+
+
+def detector(name, program, label, severity, desc):
+    return {'name': name, 'description': desc, 'programText': program, 'tags': ['aetherclaude'],
+            'rules': [{'detectLabel': label, 'severity': severity, 'description': desc,
+                       'notifications': [], 'disabled': False}]}
+
+
+DETECTORS = [
+    detector('AetherClaude: posture below 70',
+             "A = data('aetherclaude.posture.score').publish(label='A', enable=False)\n"
+             "detect(when(A < 70, lasting='10m'), off=when(A >= 70, lasting='10m')).publish('Posture below 70')",
+             'Posture below 70', 'Major',
+             'The posture score has been below 70 for 10 minutes: one or more rings are red.'),
+    detector('AetherClaude: ring red',
+             "H = data('aetherclaude.ring.health').min(by=['ring']).publish(label='H', enable=False)\n"
+             "detect(when(H < 1, lasting='10m'), off=when(H >= 1, lasting='10m')).publish('Ring red')",
+             'Ring red', 'Major',
+             'A ring has been red for 10 minutes (one alert per ring). The ring dimension names it.'),
+    detector('AetherClaude: DefenseClaw gateway silent',
+             _NOT_REPORTING
+             + "not_reporting.detector(stream=data('defenseclaw.process.uptime_seconds').max(), "
+               "resource_identifier=None, duration='10m').publish('DefenseClaw gateway silent')",
+             'DefenseClaw gateway silent', 'Critical',
+             'No DefenseClaw gateway metrics for 10 minutes: the gateway, the collector or the host is down.'),
+    detector('AetherClaude: dashboard metrics stopped',
+             _NOT_REPORTING
+             + "not_reporting.detector(stream=data('aetherclaude.posture.score').max(), "
+               "resource_identifier=None, duration='10m').publish('Dashboard metrics stopped')",
+             'Dashboard metrics stopped', 'Critical',
+             'No posture score for 10 minutes: the dashboard, the collector or the host is down.'),
+]
+
+
 def layout():
     """[(chart_spec, row, column, width, height)] — checks each row fills 12 columns."""
     out, row = [], 0
@@ -337,6 +377,28 @@ def apply(api):
     print(f'https://app.{api.base.split(".")[1]}.observability.splunkcloud.com/#/dashboard/{dash["id"]}')
 
 
+def find_detector(api, name):
+    res = api.call('GET', '/v2/detector', query={'name': name, 'limit': 50})
+    for d in (res or {}).get('results', []):
+        if d.get('name') == name:
+            return d
+    return None
+
+
+def apply_detectors(api):
+    for spec in DETECTORS:
+        api.call('POST', '/v2/detector/validate', spec)
+        existing = find_detector(api, spec['name'])
+        if existing:
+            body = dict(existing)
+            body.update(spec)
+            api.call('PUT', f'/v2/detector/{existing["id"]}', body)
+            print(f'  updated detector {spec["name"]}')
+        else:
+            d = api.call('POST', '/v2/detector', spec)
+            print(f'  created detector {spec["name"]} ({d["id"]})')
+
+
 def validate(api, hours=2):
     """Run each chart's program over the last few hours and print the latest
     value of every series it publishes."""
@@ -351,6 +413,9 @@ def validate(api, hours=2):
         print(f'  {spec["name"]}: {len(series_pts)} series' + ('' if series_pts else f' (no data in {hours} h)'))
         for label, pts in sorted(series_pts.items())[:8]:
             print(f'      {label}: latest {pts[-1][1]:g} ({len(pts)} points)')
+    for spec in DETECTORS:
+        api.call('POST', '/v2/detector/validate', spec)
+        print(f'  detector {spec["name"]}: valid')
     return bad
 
 
@@ -378,6 +443,7 @@ def main():
     if a.validate:
         return 1 if validate(api) else 0
     apply(api)
+    apply_detectors(api)
     return 0
 
 
