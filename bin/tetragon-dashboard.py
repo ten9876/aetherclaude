@@ -859,6 +859,18 @@ def init_db():
         session_id TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )''')
+    # Forwarded runs waiting to be checked or sent again (ao_resend_worker),
+    # keyed by eval_results.id, and the spans each send carried (pacing).
+    conn.execute('''CREATE TABLE IF NOT EXISTS ao_resend (
+        row_id INTEGER PRIMARY KEY,
+        entry TEXT NOT NULL,
+        trace_id TEXT,
+        state TEXT NOT NULL,
+        due REAL NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        sent_at REAL
+    )''')
+    conn.execute('CREATE TABLE IF NOT EXISTS ao_sends (ts REAL NOT NULL, spans INTEGER NOT NULL)')
     # Defense Posture history — one snapshot every ~300s from scan_rings
     # (288 rows/day, pruned >30d by db_pruner). Powers the exec view's
     # delta-vs-24h and the /api/trends posture series. ts uses the same
@@ -921,7 +933,25 @@ def _ao_trace_url(stream_url, session_id, trace_id):
         return f'{page}?traceId={trace_id}&tableLevel=traces&tabView=conversation' if trace_id else page
     return f'{stream_url}?traceId={trace_id}' if trace_id else stream_url
 
-def _parse_claude_trace(path, max_chars=4000, max_spans=60):
+_TASK_NOTE_FIELD = re.compile(r'<(tool-use-id|status|summary|result)>(.*?)</\1>', re.S)
+
+
+def _task_notification(text):
+    """(tool_use_id, text) from a background subagent's <task-notification>,
+    or None. The text is what the model was told: status, summary, result."""
+    if '<task-notification>' not in (text or ''):
+        return None
+    f = {k: v.strip() for k, v in _TASK_NOTE_FIELD.findall(text)}
+    if not f.get('tool-use-id'):
+        return None
+    import html
+    head = f"Background agent {f.get('status') or 'finished'}"
+    if f.get('summary'):
+        head += f": {html.unescape(f['summary'])}"
+    return f['tool-use-id'], head + (f"\n\n{html.unescape(f['result'])}" if f.get('result') else '')
+
+
+def _parse_claude_trace(path, max_chars=20_000, max_spans=60, prompt_chars=32_000):
     """Parse a Claude Code session transcript into an ordered agent trace.
     Returns {input, output, spans, in_tokens, out_tokens, context_tokens,
     start, duration_ns} where spans is an ordered list of per-turn LLM spans and
@@ -935,10 +965,16 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
     The transcript is newline-delimited JSON: {type: user|assistant,
     message: {role, model, content:[...], usage:{input_tokens,output_tokens}}}.
     tool_result blocks (in user messages) are matched back to their tool_use by
-    id. Best-effort — returns a minimal structure on any problem so trace
+    id. A subagent launched in the background answers later, in a task
+    notification the model receives (an 'attachment' record of type
+    queued_command, or a user turn); its result becomes the output of the
+    Agent call it names, so the trace shows what the model was told. The
+    prompt keeps up to prompt_chars characters, every other field max_chars.
+    Best-effort — returns a minimal structure on any problem so trace
     logging never breaks the ingest path."""
     first_user, last_assistant = '', ''
     spans, tool_results, tool_result_ts = [], {}, {}
+    notes = {}   # tool_use_id -> (notification text, time delivered)
     in_tokens = out_tokens = context_tokens = 0
     first_ts = last_ts = last_input_ts = None
 
@@ -973,6 +1009,19 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                         txt = c if isinstance(c, str) else (json.dumps(c) if c is not None else '')
                         tool_results[p['tool_use_id']] = (txt or '')[:max_chars]
                         tool_result_ts[p['tool_use_id']] = _ts(rec)
+            # Delivered task notifications only: a queued one the run never
+            # took in (it ended first) was not seen by the model.
+            delivered = []
+            att = rec.get('attachment')
+            if rec.get('type') == 'attachment' and isinstance(att, dict) and att.get('type') == 'queued_command':
+                delivered.append(str(att.get('prompt') or ''))
+            elif rec.get('type') == 'user':
+                delivered += [p.get('text') or '' for p in (content if isinstance(content, list) else [{'type': 'text', 'text': content}])
+                              if isinstance(p, dict) and p.get('type') == 'text' and isinstance(p.get('text'), str)]
+            for text in delivered:
+                note = _task_notification(text)
+                if note and note[0] not in notes:
+                    notes[note[0]] = (note[1][:max_chars], _ts(rec))
         # Pass 2: build ordered spans
         for line in lines:
             line = line.strip()
@@ -994,7 +1043,7 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                 last_input_ts = ts or last_input_ts
                 for p in parts:
                     if isinstance(p, dict) and p.get('type') == 'text' and p.get('text') and not first_user:
-                        first_user = p['text'][:max_chars]
+                        first_user = p['text'][:prompt_chars]
             elif role == 'assistant':
                 usage = msg.get('usage') or {}
                 it = int(usage.get('input_tokens', 0) or 0)
@@ -1015,10 +1064,15 @@ def _parse_claude_trace(path, max_chars=4000, max_spans=60):
                 for p in parts:
                     if isinstance(p, dict) and p.get('type') == 'tool_use' and len(spans) < max_spans:
                         tid = p.get('id')
+                        output, done_ts = tool_results.get(tid, ''), tool_result_ts.get(tid)
+                        if tid in notes:
+                            # The launch reply is harness bookkeeping; the
+                            # notification is the agent's answer.
+                            output, done_ts = notes[tid][0], notes[tid][1] or done_ts
                         spans.append({'kind': 'tool', 'name': p.get('name', 'tool'),
                                       'input': json.dumps(p.get('input', {}))[:max_chars],
-                                      'output': tool_results.get(tid, ''), 'id': tid,
-                                      'created_at': ts, 'duration_ns': _ns(ts, tool_result_ts.get(tid))})
+                                      'output': output, 'id': tid,
+                                      'created_at': ts, 'duration_ns': _ns(ts, done_ts)})
     except Exception:
         pass
     return {'input': first_user, 'output': last_assistant, 'spans': spans,
@@ -1134,6 +1188,19 @@ def _prepare_live_records(traces, sessions):
         if r['_t'] is not None and r['_t'] < LIVE_TOOL_CONTENT_SINCE:
             r['_evals'].pop('agentic_session_success', None)
             r['_evals'].pop('agent_efficiency', None)
+    # A run that reached Agent Observability without its text (over Splunk's
+    # AI-span limit; the resend worker replaces it) was scored on nothing, and
+    # so was every issue/PR session it belongs to. Their scores are left out
+    # until the run is replaced.
+    blank_sessions = set()
+    for r in traces:
+        if not str(r.get('input') or '').strip():
+            r['_evals'] = {}
+            if r.get('session_id'):
+                blank_sessions.add(r['session_id'])
+    for r in sessions:
+        if r.get('id') in blank_sessions:
+            r['_evals'] = {}
 
 
 def _live_eval_rows(traces, sessions, since_24h):
@@ -1223,6 +1290,169 @@ def _ao_forward_child():
     entry = json.load(sys.stdin)
     url = galileo_forward(entry, progress=lambda stage: print(f'stage {stage}', flush=True))
     print(json.dumps({'url': url}), flush=True)
+
+
+# --- Agent Observability: check every forwarded run, resend blank ones -------
+# Splunk limits "AI spans" org-wide (a burst of ~150, refilling at ~4-5 a
+# minute, 2026-12-15); a span over the limit is stored without its text, and
+# the evaluators then score an empty run. Every forwarded run is checked once
+# its spans are searchable. A run with under AO_MIN_KEPT of its spans whole is
+# deleted and sent again after AO_RESEND_WAIT, at most AO_RESEND_MAX times.
+# Live runs go out at once; resends (and runs queued with --ao-requeue) wait
+# until the spans sent in the last hour leave room under AO_HOURLY_SPAN_BUDGET.
+AO_VERIFY_DELAY = 180
+AO_INGEST_GRACE = 15 * 60
+AO_RESEND_WAIT = 20 * 60
+AO_RESEND_MAX = 3
+AO_MIN_KEPT = 0.9
+AO_HOURLY_SPAN_BUDGET = 200
+_ao_ids_cache = {}
+
+
+def _ao_rest(path, body=None):
+    """Agent Observability REST call under the project (path after /projects/{id}/)."""
+    base = f'https://app.{AO_REALM}.observability.splunkcloud.com/ao/api/v2/projects'
+    headers = {'X-SF-Token': os.environ.get('SPLUNK_AO_O11Y_TOKEN', ''), 'Content-Type': 'application/json'}
+    if not _ao_ids_cache:
+        req = _urlreq.Request(f'{base}/paginated', data=b'{}', method='POST', headers=headers)
+        with _urlreq.urlopen(req, timeout=30) as r:
+            pid = next(str(p['id']) for p in json.loads(r.read()).get('projects') or []
+                       if p.get('name') == GALILEO_PROJECT)
+        with _urlreq.urlopen(_urlreq.Request(f'{base}/{pid}/log_streams', headers=headers), timeout=30) as r:
+            d = json.loads(r.read())
+        streams = d if isinstance(d, list) else (d.get('log_streams') or d.get('items') or [])
+        _ao_ids_cache.update(pid=pid, lsid=next(str(s['id']) for s in streams if s.get('name') == GALILEO_LOG_STREAM))
+    body = dict(body or {}, log_stream_id=_ao_ids_cache['lsid'])
+    req = _urlreq.Request(f"{base}/{_ao_ids_cache['pid']}/{path}", data=json.dumps(body).encode(),
+                          method='POST', headers=headers)
+    with _urlreq.urlopen(req, timeout=60) as r:
+        return json.loads(r.read() or b'{}')
+
+
+def _ao_by_id(column, value):
+    return [{'type': 'id', 'column_id': column, 'operator': 'eq', 'value': value}]
+
+
+def _ao_trace_kept(trace_id):
+    """(spans with text, spans) stored for one trace."""
+    spans = _ao_rest('spans/search', {'limit': 200, 'filters': _ao_by_id('trace_id', trace_id)}).get('records') or []
+    return sum(1 for s in spans if str(s.get('input') or '') not in ('', '[]')), len(spans)
+
+
+def _ao_delete_trace(trace_id):
+    _ao_rest('traces/delete', {'filters': _ao_by_id('id', trace_id)})
+
+
+def _ao_trace_id_from_url(url):
+    """The traceId in a console link (it sits in the '#' fragment)."""
+    m = re.search(r'[?&]traceId=([^&#]+)', url or '')
+    return m.group(1) if m else None
+
+
+def _ao_run_spans(entry):
+    """Spans one forward of this run sends: its turns and tools plus the agent span."""
+    return len(_parse_claude_trace(entry.get('jsonl_path') or '')['spans']) + 1
+
+
+def _ao_note_send(spans, conn=None):
+    own = conn is None
+    conn = conn or sqlite3.connect(EVENTS_DB, timeout=30)
+    try:
+        conn.execute('INSERT INTO ao_sends (ts, spans) VALUES (?,?)', (time.time(), spans))
+        conn.execute('DELETE FROM ao_sends WHERE ts < ?', (time.time() - 7200,))
+        conn.commit()
+    finally:
+        if own:
+            conn.close()
+
+
+def _ao_spans_last_hour(conn, now):
+    return conn.execute('SELECT COALESCE(SUM(spans), 0) FROM ao_sends WHERE ts >= ?', (now - 3600,)).fetchone()[0]
+
+
+def _ao_queue(conn, row_id, entry, trace_id, state, due, attempts=0, sent_at=None):
+    conn.execute('INSERT OR REPLACE INTO ao_resend (row_id, entry, trace_id, state, due, attempts, sent_at) '
+                 'VALUES (?,?,?,?,?,?,?)', (row_id, json.dumps(entry), trace_id, state, due, attempts, sent_at))
+    conn.commit()
+
+
+def _ao_resend_tick(now=None):
+    """One pass over the due checks and at most one due resend."""
+    now = now or time.time()
+    conn = sqlite3.connect(EVENTS_DB, timeout=30)
+    try:
+        due = conn.execute('SELECT row_id, entry, trace_id, state, attempts, sent_at FROM ao_resend '
+                           'WHERE due <= ? ORDER BY due', (now,)).fetchall()
+        sent_one = False
+        for row_id, entry_json, trace_id, state, attempts, sent_at in due:
+            entry = json.loads(entry_json)
+            label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')} (row {row_id})"
+            if state == 'check':
+                kept, total = _ao_trace_kept(trace_id)
+                if not total and now - (sent_at or now) < AO_INGEST_GRACE:
+                    conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 120, row_id)); conn.commit()
+                    continue
+                if total and kept / total >= AO_MIN_KEPT:
+                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
+                    continue
+                if attempts >= AO_RESEND_MAX:
+                    print(f'ao verify {label}: {kept}/{total} spans kept their text after {attempts} resends; '
+                          f'giving up', file=sys.stderr)
+                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
+                    continue
+                print(f'ao verify {label}: {kept}/{total} spans kept their text; resending in '
+                      f'{AO_RESEND_WAIT // 60} min', file=sys.stderr)
+                conn.execute("UPDATE ao_resend SET state='send', due=? WHERE row_id=?", (now + AO_RESEND_WAIT, row_id))
+                conn.commit()
+            elif state == 'send' and not sent_one:
+                spans = _ao_run_spans(entry)
+                if _ao_spans_last_hour(conn, now) + spans > AO_HOURLY_SPAN_BUDGET:
+                    conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 300, row_id)); conn.commit()
+                    continue
+                sent_one = True
+                if trace_id:
+                    _ao_delete_trace(trace_id)
+                _ao_note_send(spans, conn)
+                url = _ao_forward_isolated(entry)
+                new_id = _ao_trace_id_from_url(url)
+                if url:
+                    conn.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, row_id))
+                if new_id:
+                    _ao_queue(conn, row_id, entry, new_id, 'check', time.time() + AO_VERIFY_DELAY,
+                              attempts + 1, time.time())
+                elif attempts + 1 >= AO_RESEND_MAX:
+                    print(f'ao resend {label}: no trace after {attempts + 1} sends; giving up', file=sys.stderr)
+                    conn.execute('DELETE FROM ao_resend WHERE row_id=?', (row_id,)); conn.commit()
+                else:
+                    _ao_queue(conn, row_id, entry, None, 'send', now + AO_RESEND_WAIT, attempts + 1)
+    finally:
+        conn.close()
+
+
+def ao_resend_worker():
+    while True:
+        if _ao_enabled():
+            try:
+                _ao_resend_tick()
+            except Exception as e:
+                _log_exc('ao_resend_worker', e)
+        time.sleep(30)
+
+
+def _ao_requeue(since_iso):
+    """--ao-requeue: send every run recorded since since_iso again (paced by the
+    dashboard's resend worker), replacing its trace."""
+    conn = sqlite3.connect(EVENTS_DB, timeout=30)
+    try:
+        rows = conn.execute("SELECT id, flow, ref, status, trace_id, jsonl_path, galileo_trace_url FROM eval_results "
+                            "WHERE kind='run' AND ts >= ? AND jsonl_path IS NOT NULL ORDER BY id", (since_iso,)).fetchall()
+        now = time.time()
+        for i, (rid, flow, ref, status, trace_id, path, url) in enumerate(rows):
+            entry = {'flow': flow, 'ref': ref, 'status': status, 'trace_id': trace_id, 'jsonl_path': path}
+            _ao_queue(conn, rid, entry, _ao_trace_id_from_url(url), 'send', now + i)
+        print(f'queued {len(rows)} runs recorded since {since_iso}')
+    finally:
+        conn.close()
 
 _live_scores_cache = {'t': 0.0, 'data': None}
 def _galileo_live_scores(max_age=300):
@@ -1365,19 +1595,21 @@ def _operating_notes_loop():
         time.sleep(1800)
 
 
-# Agent Observability drops span text silently: a run sent as one large
-# upload arrives with every span empty, and a trace keeps roughly its first
-# 117 KB of span text (measured 2026-12-15 with synthetic and real runs). So a
-# run goes out in small uploads (AO_EXPORT_BATCH_SIZE) and its text is fitted
-# to AO_TRACE_CONTENT_BUDGET characters: the prompt once (agent span and first
-# model turn), then tool arguments and results shortened evenly.
-AO_TRACE_CONTENT_BUDGET = 96_000
+# The evaluators read a run's span text: per run for some, per issue/PR
+# session (every run for #N together) for others, so a run's text is kept to
+# AO_TRACE_CONTENT_BUDGET characters. The prompt goes whole into the trace,
+# the agent span and the first model turn; later turns point back to it. Tool
+# arguments and results share the rest: fields that fit stay whole, the
+# longest are cut to one common length (between AO_TOOL_FIELD_MIN and
+# AO_TOOL_FIELD_MAX). Judges treat a cut result as unverified, so the cap is
+# no lower than it needs to be.
+AO_TRACE_CONTENT_BUDGET = 160_000
 # Spans carry their real durations but not their start times: a run sent with
 # the transcript's start times arrived with every span empty, and the same run
 # without them (durations kept) arrived whole (2026-12-15).
 AO_SEND_DURATIONS = True
-AO_TOOL_FIELD_MAX = 1500
-AO_TOOL_FIELD_MIN = 200
+AO_TOOL_FIELD_MAX = 8000
+AO_TOOL_FIELD_MIN = 500
 AO_LATER_TURN_INPUT = '(continues after the tool results above)'
 
 
@@ -1387,7 +1619,8 @@ def _ao_fit_content(t, budget=AO_TRACE_CONTENT_BUDGET):
         text = text or ''
         return text if len(text) <= n else text[:max(0, n - 14)] + ' …[truncated]'
     first_llm = True
-    fixed = len(t.get('input') or '') + len(t.get('output') or '')
+    # The prompt rides on the trace and the agent span as well as the first turn.
+    fixed = 2 * len(t.get('input') or '') + 2 * len(t.get('output') or '')
     tools = []
     for sp in t['spans']:
         if sp['kind'] == 'llm':
@@ -1398,8 +1631,16 @@ def _ao_fit_content(t, budget=AO_TRACE_CONTENT_BUDGET):
         else:
             tools.append(sp)
     if tools:
-        per_field = (budget - fixed) // (2 * len(tools))
-        cap = max(AO_TOOL_FIELD_MIN, min(AO_TOOL_FIELD_MAX, per_field))
+        lengths = sorted(len(sp.get(k) or '') for sp in tools for k in ('input', 'output'))
+        room, cap = budget - fixed, AO_TOOL_FIELD_MAX
+        # The largest common cap c with sum(min(len, c)) <= room.
+        for i, n in enumerate(lengths):
+            rest = len(lengths) - i
+            if n * rest > room:
+                cap = room // rest
+                break
+            room -= n
+        cap = max(AO_TOOL_FIELD_MIN, min(AO_TOOL_FIELD_MAX, cap))
         for sp in tools:
             sp['input'], sp['output'] = cut(sp.get('input'), cap), cut(sp.get('output'), cap)
     return t
@@ -13765,11 +14006,17 @@ a{{color:#0a6aba}}
                         label, t0 = f"{e.get('flow', 'other')}#{e.get('ref', '')}", time.time()
                         url = None
                         try:
+                            _ao_note_send(_ao_run_spans(e))
                             url = _ao_forward_isolated(e)
                             if url:
                                 c = sqlite3.connect(EVENTS_DB, timeout=30)
                                 c.execute('UPDATE eval_results SET galileo_trace_url=? WHERE id=?', (url, rid))
-                                c.commit(); c.close()
+                                c.commit()
+                                new_id = _ao_trace_id_from_url(url)
+                                if new_id:
+                                    _ao_queue(c, rid, e, new_id, 'check', time.time() + AO_VERIFY_DELAY,
+                                              sent_at=time.time())
+                                c.close()
                         except Exception as _be:
                             print(f'eval-ingest bg forward: {_be}', file=sys.stderr)
                         finally:
@@ -14254,11 +14501,14 @@ for _m in ('GET', 'POST'):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');p.add_argument('--ao-requeue',metavar='SINCE',help='queue every agent run recorded since SINCE (UTC ISO time) to be sent to Agent Observability again, then exit');a=p.parse_args()
     if a.ao_forward:
         _ao_forward_child()
         return
     init_db()
+    if a.ao_requeue:
+        _ao_requeue(a.ao_requeue)
+        return
     init_eslogger_db()
     try:
         moved = migrate_eslogger_rows()
@@ -14286,6 +14536,7 @@ def main():
     threading.Thread(target=codegraph_watch,daemon=True).start()
     threading.Thread(target=webhook_intake_watch,daemon=True).start()
     threading.Thread(target=_operating_notes_loop,daemon=True).start()
+    threading.Thread(target=ao_resend_worker,daemon=True).start()
     threading.Thread(target=db_batch_writer,daemon=True).start()
     threading.Thread(target=db_pruner,daemon=True).start()
     threading.Thread(target=session_archiver,daemon=True).start()

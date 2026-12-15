@@ -17,6 +17,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('tetragon_dashboard',
@@ -128,6 +129,35 @@ def main():
     check('transcript: tool call runs from the reply to its result', tool1['duration_ns'] == 2_500_000_000)
     check('transcript: context tokens include cached input', tr['context_tokens'] == 9005 and tr['in_tokens'] == 5)
 
+    # A background subagent's answer (a delivered task notification) becomes
+    # the output of the Agent call it names; an undelivered one does not.
+    tn = os.path.join(d, 'tn.jsonl')
+    note = ('<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>{id}</tool-use-id>\n<status>completed</status>\n'
+            '<summary>Agent "Security audit" finished</summary>\n<result>**Verdict:** no findings &amp; clean</result>\n'
+            '</task-notification>')
+    with open(tn, 'w') as f:
+        for rec in (
+            {'type': 'user', 'timestamp': '2026-12-15T10:00:00Z', 'message': {'role': 'user', 'content': 'R' * 50000}},
+            {'type': 'assistant', 'timestamp': '2026-12-15T10:00:02Z', 'message': {'role': 'assistant', 'content': [
+                {'type': 'tool_use', 'id': 'ag1', 'name': 'Agent', 'input': {'subagent_type': 'security-audit'}},
+                {'type': 'tool_use', 'id': 'ag2', 'name': 'Agent', 'input': {'subagent_type': 'security-audit'}}]}},
+            {'type': 'user', 'timestamp': '2026-12-15T10:00:03Z', 'message': {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'ag1', 'content': 'Async agent launched successfully.'},
+                {'type': 'tool_result', 'tool_use_id': 'ag2', 'content': 'Async agent launched successfully.'}]}},
+            {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': '2026-12-15T10:00:30Z', 'content': note.format(id='ag2')},
+            {'type': 'attachment', 'timestamp': '2026-12-15T10:00:42Z',
+             'attachment': {'type': 'queued_command', 'prompt': note.format(id='ag1')}},
+            {'type': 'assistant', 'timestamp': '2026-12-15T10:00:50Z', 'message': {'role': 'assistant', 'content': [
+                {'type': 'text', 'text': 'The audit came back clean.'}]}}):
+            f.write(_json.dumps(rec) + '\n')
+    tr = td._parse_claude_trace(tn)
+    ag1, ag2 = [s for s in tr['spans'] if s['kind'] == 'tool']
+    check('subagent result: delivered notification is the Agent call\'s output',
+          ag1['output'].startswith('Background agent completed: Agent "Security audit" finished')
+          and '**Verdict:** no findings & clean' in ag1['output'] and ag1['duration_ns'] == 40_000_000_000, ag1['output'])
+    check('subagent result: an undelivered notification is left out', ag2['output'] == 'Async agent launched successfully.')
+    check('prompt kept to prompt_chars', len(tr['input']) == 32_000, str(len(tr['input'])))
+
     stream = td.AO_STREAM_URL.format(console='https://c', project_id='P', stream_id='S')
     check('AO link: trace inside its session',
           td._ao_trace_url(stream, 'SESS', 'T') ==
@@ -202,11 +232,11 @@ def main():
           rows['tool_error_rate']['better'] == 'low' and rows['toxicity']['group'] == 'guardrail' and ia['better'] == 'high')
 
     te = {'metric_info': {'20fc': {'metric_key_alias': 'tool_error_rate', 'status_type': 'roll_up', 'value': None}},
-          'metrics': {'20fc_multijudge_average': 1.0}, 'created_at': '2026-12-15T03:17:37.000000Z'}
+          'metrics': {'20fc_multijudge_average': 1.0}, 'created_at': '2026-12-15T03:17:37.000000Z', 'input': 'Review PR #1'}
     old_run, new_run = dict(te, name='turn-1'), dict(te, name='review#7878')
     td._prepare_live_records([old_run, new_run], [])
     adv = {'metric_info': {'9287': {'metric_key_alias': 'agentic_workflow_success', 'status_type': 'success', 'value': [0.0]}},
-           'created_at': '2026-12-15T03:17:37Z'}
+           'created_at': '2026-12-15T03:17:37Z', 'input': 'Fix issue #1'}
     s_old = {'metric_info': {'2fb2': {'metric_key_alias': 'agentic_session_success', 'status_type': 'success', 'value': [0.0]},
                              '16a8': {'metric_key_alias': 'agent_efficiency', 'status_type': 'success', 'value': [0.0]}},
              'created_at': '2026-12-15T03:00:00Z'}
@@ -220,6 +250,21 @@ def main():
     check('tool errors from pre-fix traces (empty tool spans) are left out',
           'tool_error_rate' not in old_run['_evals'] and new_run['_evals'].get('tool_error_rate') == 1.0
           and new_run['_t'] is not None, str((old_run['_evals'], new_run['_evals'])))
+
+    # Runs stored without their text (Splunk's AI-span limit) were scored on
+    # nothing: their scores, and their sessions', stay out of the card.
+    judged = {'metric_info': {'9287': {'metric_key_alias': 'agentic_workflow_success', 'status_type': 'success', 'value': [1.0]}},
+              'created_at': '2026-12-15T14:00:00Z', 'name': 'review#2'}
+    s_judged = {'metric_info': {'2fb2': {'metric_key_alias': 'agentic_session_success', 'status_type': 'success', 'value': [0.0]}},
+                'created_at': '2026-12-15T14:00:00Z', 'name': 'review#2'}
+    whole_run, blank_run = dict(judged, input='Review PR #2', session_id='S1'), dict(judged, input='', session_id='S2')
+    loose_run = dict(judged, input='Review PR #3', session_id='S2')
+    s1, s2, s3 = dict(s_judged, id='S1'), dict(s_judged, id='S2'), dict(s_judged)
+    td._prepare_live_records([whole_run, blank_run, loose_run, dict(judged, input='')], [s1, s2, s3])
+    check('blank runs and their sessions: scores left out, others kept',
+          not blank_run['_evals'] and not s2['_evals'] and whole_run['_evals'] and loose_run['_evals']
+          and s1['_evals'] and s3['_evals'],
+          str((blank_run['_evals'], s2['_evals'], s1['_evals'], s3['_evals'])))
 
     gone = {'state': 'degraded', 'last_error': 'admission scanning is off for one or more connector roots; the gateway log names each root',
             'details': {'admission_scanning_off': ['claudecode'], 'watch_roots_unavailable': 2}}
@@ -243,6 +288,16 @@ def main():
     small = {'input': 'p', 'output': 'f', 'spans': [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'x' * 900}]}
     td._ao_fit_content(small)
     check('short tool text is left whole', small['spans'][0]['output'] == 'x' * 900)
+    mixed = {'input': 'P' * 30000, 'output': 'F' * 1000, 'spans': (
+        [{'kind': 'llm', 'input': 'P' * 30000, 'output': 'o' * 500}]
+        + [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'r' * n} for n in (300, 2000, 9000, 20000, 20000)]
+        + [{'kind': 'tool', 'input': '{"command": "ls"}', 'output': 'r' * 20000} for _ in range(10)])}
+    td._ao_fit_content(mixed)
+    outs = [len(x['output']) for x in mixed['spans'] if x['kind'] == 'tool']
+    total = 2 * len(mixed['input']) + 2 * len(mixed['output']) + sum(len(x['input']) + len(x['output']) for x in mixed['spans'])
+    check('tool text: short results whole, long ones cut to one common length within the budget',
+          outs[0] == 300 and outs[1] == 2000 and len(set(outs[3:])) == 1 and outs[2] <= outs[3] <= td.AO_TOOL_FIELD_MAX
+          and outs[3] > 2000 and total <= td.AO_TRACE_CONTENT_BUDGET, str((outs, total)))
 
     # galileo_forward: no start times reach the SDK, the real ones ride in metadata.
     import types
@@ -311,6 +366,64 @@ def main():
         check('two early hangs: gives up', td._ao_forward_isolated({'flow': 'review'}) is None and len(calls) == 2)
     finally:
         td.subprocess.run = real_run
+    # Every forwarded run is checked; a blank one is deleted and sent again
+    # after a wait, a bounded number of times, inside the hourly span budget.
+    td.EVENTS_DB = os.path.join(tempfile.mkdtemp(), 'events.db')
+    td.init_db()
+    fake = {'kept': {}, 'deleted': [], 'sent': [], 'next': iter(['T2', 'T3', 'T4'])}
+    saved = (td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans)
+    td._ao_trace_kept = lambda tid: fake['kept'].get(tid, (0, 0))
+    td._ao_delete_trace = lambda tid: fake['deleted'].append(tid)
+    def fake_forward(e):
+        fake['sent'].append(e['ref'])
+        return f"https://c/x/sessions/S?traceId={next(fake['next'])}&tableLevel=traces"
+    td._ao_forward_isolated = fake_forward
+    td._ao_run_spans = lambda e: 30
+    def queued(rid=1):
+        c = sqlite3.connect(td.EVENTS_DB)
+        r = c.execute('SELECT trace_id, state, due, attempts FROM ao_resend WHERE row_id=?', (rid,)).fetchone()
+        c.close()
+        return r
+    try:
+        c = sqlite3.connect(td.EVENTS_DB)
+        c.execute("INSERT INTO eval_results (id, kind, flow, ref) VALUES (1, 'run', 'review', '7')")
+        c.commit()
+        entry = {'flow': 'review', 'ref': '7', 'jsonl_path': '/x'}
+        t0 = 1_000_000.0
+        td._ao_queue(c, 1, entry, 'T1', 'check', t0, sent_at=t0 - 200)
+        c.close()
+        td._ao_resend_tick(now=t0)
+        check('resend: not searchable yet -> checked again shortly', queued()[1] == 'check' and queued()[2] == t0 + 120, str(queued()))
+        fake['kept']['T1'] = (0, 25)
+        td._ao_resend_tick(now=t0 + 120)
+        check('resend: blank run waits, then goes again', queued()[1] == 'send' and queued()[2] == t0 + 120 + td.AO_RESEND_WAIT, str(queued()))
+        later = t0 + 120 + td.AO_RESEND_WAIT
+        td._ao_note_send(td.AO_HOURLY_SPAN_BUDGET - 10)
+        td._ao_resend_tick(now=later)
+        check('resend: held while the hour\'s spans would pass the budget', not fake['sent'] and queued()[2] == later + 300, str(queued()))
+        c = sqlite3.connect(td.EVENTS_DB); c.execute('DELETE FROM ao_sends'); c.commit(); c.close()
+        td._ao_resend_tick(now=later + 300)
+        c = sqlite3.connect(td.EVENTS_DB)
+        url = c.execute('SELECT galileo_trace_url FROM eval_results WHERE id=1').fetchone()[0]
+        c.close()
+        check('resend: old trace deleted, run sent, row relinked, new trace queued for a check',
+              fake['deleted'] == ['T1'] and fake['sent'] == ['7'] and 'traceId=T2' in url
+              and queued()[:2] == ('T2', 'check') and queued()[3] == 1, str((fake, url, queued())))
+        fake['kept']['T2'] = (24, 25)
+        td._ao_resend_tick(now=time.time() + td.AO_VERIFY_DELAY + 1)
+        check('resend: a whole run leaves the queue', queued() is None)
+        c = sqlite3.connect(td.EVENTS_DB)
+        td._ao_queue(c, 1, entry, 'T9', 'check', 0, attempts=td.AO_RESEND_MAX, sent_at=0)
+        c.close()
+        fake['kept']['T9'] = (1, 25)
+        td._ao_resend_tick(now=t0)
+        check('resend: gives up after the last attempt', queued() is None and len(fake['sent']) == 1)
+    finally:
+        td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans = saved
+    check('trace id read from a console link',
+          td._ao_trace_id_from_url('https://c/#/x/sessions/S?traceId=abc&tableLevel=traces') == 'abc'
+          and td._ao_trace_id_from_url(None) is None)
+
     env = {k: v for k, v in os.environ.items() if not k.startswith(('SPLUNK_AO', 'GALILEO'))}
     env['HOME'] = tempfile.mkdtemp()     # no ~/.env: Agent Observability unconfigured
     r = real_run([sys.executable, td.__file__, '--ao-forward'], input='{"flow": "review", "ref": "1"}',
