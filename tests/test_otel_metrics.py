@@ -427,6 +427,26 @@ def main():
         check('resend: gives up after the last attempt', queued() is None and len(fake['sent']) == 1)
     finally:
         td._ao_trace_kept, td._ao_delete_trace, td._ao_forward_isolated, td._ao_run_spans = saved
+    c = sqlite3.connect(td.EVENTS_DB)
+    c.execute("INSERT INTO eval_results (id, kind, flow, ref, ts, jsonl_path, galileo_trace_url) VALUES "
+              "(5, 'run', 'review', '9', '2026-12-15T10:00:00Z', '/x', 'https://c/#/s/S?traceId=T5&x=1'), "
+              "(6, 'run', 'review', '8', '2026-12-14T10:00:00Z', '/x', 'https://c/#/s/S?traceId=T6')")
+    c.commit(); c.close()
+    td._ao_requeue('2026-12-15T00:00:00Z')
+    check('requeue: runs since the time are queued for a check of their current trace',
+          queued(5)[:2] == ('T5', 'check') and queued(6) is None, str((queued(5), queued(6))))
+    td._ao_requeue('2026-12-15T00:00:00Z', whole=True)
+    check('requeue whole: queued to be sent again', queued(5)[:2] == ('T5', 'send'))
+    c = sqlite3.connect(td.EVENTS_DB)
+    td._ao_queue(c, 7, {'flow': 'review', 'ref': '7'}, 'GONE', 'check', 0, sent_at=0)
+    c.execute('DELETE FROM ao_resend WHERE row_id=5'); c.commit(); c.close()
+    saved_kept = td._ao_trace_kept
+    td._ao_trace_kept = lambda tid: (0, 0)
+    try:
+        td._ao_resend_tick(now=t0)
+    finally:
+        td._ao_trace_kept = saved_kept
+    check('requeue: a trace that no longer exists is sent again', queued(7)[1] == 'send', str(queued(7)))
     check('trace id read from a console link',
           td._ao_trace_id_from_url('https://c/#/x/sessions/S?traceId=abc&tableLevel=traces') == 'abc'
           and td._ao_trace_id_from_url(None) is None)

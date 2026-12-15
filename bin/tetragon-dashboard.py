@@ -1388,8 +1388,8 @@ def _ao_resend_tick(now=None):
             entry = json.loads(entry_json)
             label = f"{entry.get('flow', 'other')}#{entry.get('ref', '')} (row {row_id})"
             if state == 'check':
-                kept, total = _ao_trace_kept(trace_id)
-                if not total and now - (sent_at or now) < AO_INGEST_GRACE:
+                kept, total = _ao_trace_kept(trace_id) if trace_id else (0, 0)
+                if not total and now - (sent_at or 0) < AO_INGEST_GRACE:
                     conn.execute('UPDATE ao_resend SET due=? WHERE row_id=?', (now + 120, row_id)); conn.commit()
                     continue
                 if total and kept / total >= AO_MIN_KEPT:
@@ -1439,9 +1439,10 @@ def ao_resend_worker():
         time.sleep(30)
 
 
-def _ao_requeue(since_iso):
-    """--ao-requeue: send every run recorded since since_iso again (paced by the
-    dashboard's resend worker), replacing its trace."""
+def _ao_requeue(since_iso, whole=False):
+    """--ao-requeue: queue every run recorded since since_iso for the
+    dashboard's resend worker: checked, and sent again if blank or partial
+    (whole=True: sent again regardless, replacing its trace)."""
     conn = sqlite3.connect(EVENTS_DB, timeout=30)
     try:
         rows = conn.execute("SELECT id, flow, ref, status, trace_id, jsonl_path, galileo_trace_url FROM eval_results "
@@ -1449,8 +1450,9 @@ def _ao_requeue(since_iso):
         now = time.time()
         for i, (rid, flow, ref, status, trace_id, path, url) in enumerate(rows):
             entry = {'flow': flow, 'ref': ref, 'status': status, 'trace_id': trace_id, 'jsonl_path': path}
-            _ao_queue(conn, rid, entry, _ao_trace_id_from_url(url), 'send', now + i)
-        print(f'queued {len(rows)} runs recorded since {since_iso}')
+            _ao_queue(conn, rid, entry, _ao_trace_id_from_url(url), 'send' if whole else 'check',
+                      now + i, sent_at=0)
+        print(f"queued {len(rows)} runs recorded since {since_iso} ({'resend' if whole else 'check'})")
     finally:
         conn.close()
 
@@ -14513,13 +14515,13 @@ for _m in ('GET', 'POST'):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');p.add_argument('--ao-requeue',metavar='SINCE',help='queue every agent run recorded since SINCE (UTC ISO time) to be sent to Agent Observability again, then exit');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');p.add_argument('--ao-requeue',metavar='SINCE',help='queue every agent run recorded since SINCE (UTC ISO time) to be checked in Agent Observability and sent again if blank or partial, then exit');p.add_argument('--ao-requeue-whole',action='store_true',help='with --ao-requeue: send every run again, whole or not');a=p.parse_args()
     if a.ao_forward:
         _ao_forward_child()
         return
     init_db()
     if a.ao_requeue:
-        _ao_requeue(a.ao_requeue)
+        _ao_requeue(a.ao_requeue, whole=a.ao_requeue_whole)
         return
     init_eslogger_db()
     try:
