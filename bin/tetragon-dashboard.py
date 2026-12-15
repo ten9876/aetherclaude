@@ -225,6 +225,7 @@ _SECRET_PATTERNS = [
     # Galileo API key printed alongside its var name (no stable prefix, so scope
     # to the assignment form — matches the run-agent.sh JSONL scrubber).
     (_re.compile(r'(GALILEO_API_KEY["\'= :]*)([A-Za-z0-9_\-]{20,})', _re.IGNORECASE), r'\1***'),
+    (_re.compile(r'(SPLUNK_AO_O11Y(?:_API)?_TOKEN["\'= :]*)([A-Za-z0-9_\-]{16,})', _re.IGNORECASE), r'\1***'),
     # JWTs (eyJ...)
     (_re.compile(r'(eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,})'), '***'),
     # Generic long hex/base64 that look like secrets (40+ chars of hex)
@@ -847,17 +848,28 @@ def init_db():
     conn.commit()
     conn.close()
 
-# --- Galileo forwarding (dashboard-only; the sandboxed agent never does this) ---
-# The dashboard is the ONLY component that holds GALILEO_API_KEY and reaches
-# galileo.ai (it bypasses tinyproxy). The agent POSTs a run record to
-# /api/eval-ingest over localhost and we forward it here as a Galileo trace.
-GALILEO_PROJECT = os.environ.get('GALILEO_PROJECT', 'aetherclaude')
-GALILEO_LOG_STREAM = os.environ.get('GALILEO_LOG_STREAM', 'agent-runs')
-# Human-facing console base. The Galileo SDK reads GALILEO_CONSOLE_URL to pick
-# the instance (and derives the api.* host from it); we reuse the same value to
-# build the trace deep-links so console links always match the instance the SDK
-# forwarded to. Defaults to the legacy app.galileo.ai for back-compat.
-GALILEO_CONSOLE = os.environ.get('GALILEO_CONSOLE_URL', 'https://app.galileo.ai').rstrip('/')
+# --- Agent Observability forwarding (dashboard-only; the sandboxed agent never does this) ---
+# Splunk Agent Observability (Galileo, now part of Splunk Observability Cloud)
+# holds the agent-run traces, the evaluators that score them as they land, and
+# the Signals the operating-notes loop reads. The dashboard is the ONLY
+# component that holds SPLUNK_AO_O11Y_TOKEN; it reaches the realm's hosts
+# through tinyproxy. The agent POSTs a run record to /api/eval-ingest over
+# localhost and we forward it here as a trace in the agent-runs stream. The
+# splunk_ao SDK reads SPLUNK_AO_REALM / SPLUNK_AO_O11Y_TOKEN itself. (Names
+# below keep their GALILEO_ prefix: the product and SDK are Galileo's.)
+AO_REALM = os.environ.get('SPLUNK_AO_REALM', 'us1')
+GALILEO_PROJECT = os.environ.get('SPLUNK_AO_PROJECT', 'aetherclaude')
+GALILEO_LOG_STREAM = os.environ.get('SPLUNK_AO_AGENT_STREAM', 'agent-runs')
+# Human-facing console base for links. SPLUNK_AO_STREAM_URL, when set, is a
+# template for the stream's page with {console}, {project_id} and
+# {stream_id}; without it links go to the console base.
+GALILEO_CONSOLE = os.environ.get(
+    'SPLUNK_AO_CONSOLE_URL', f'https://app.{AO_REALM}.observability.splunkcloud.com').rstrip('/')
+AO_STREAM_URL = os.environ.get('SPLUNK_AO_STREAM_URL', '')
+
+
+def _ao_enabled():
+    return bool(os.environ.get('SPLUNK_AO_O11Y_TOKEN'))
 
 def _parse_claude_trace(path, max_chars=4000, max_spans=60):
     """Parse a Claude Code session transcript into an ordered agent trace.
@@ -940,17 +952,18 @@ def _galileo_console_url():
 
     Galileo's app expects the project + log-stream UUIDs in the path — passing
     the project NAME 404s the SPA with 'Input should be a valid UUID'. Resolve
-    the names to UUIDs once (cached) and return the log-stream landing URL, or
-    None on any failure (fail-open)."""
+    the names to UUIDs once (cached) and return the stream's URL, or None on
+    any failure (fail-open)."""
     global _galileo_url_cache
     if _galileo_url_cache is not None:
         return _galileo_url_cache or None
     try:
-        from galileo.projects import get_project
-        from galileo.log_streams import get_log_stream
+        from splunk_ao.projects import get_project
+        from splunk_ao.agent_streams import get_agent_stream as get_log_stream
         p = get_project(name=GALILEO_PROJECT)
         ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
-        _galileo_url_cache = f'{GALILEO_CONSOLE}/project/{p.id}/log-streams/{ls.id}'
+        _galileo_url_cache = (AO_STREAM_URL.format(console=GALILEO_CONSOLE, project_id=p.id, stream_id=ls.id)
+                              if AO_STREAM_URL else f'{GALILEO_CONSOLE}/')
     except Exception as e:
         print(f'galileo url resolve failed ({e})', file=sys.stderr)
         _galileo_url_cache = ''
@@ -970,7 +983,7 @@ def _scorer_id_name_map():
         return _scorer_name_cache
     m = {}
     try:
-        from galileo.scorers import Scorers
+        from splunk_ao.scorers import Scorers
         for s in Scorers().list():
             sid = str(getattr(s, 'id', '') or '')
             nm = getattr(s, 'name', None)
@@ -987,9 +1000,9 @@ _UUID_METRIC_RE = _re.compile(
 def _live_window(pid, lsid, start, end, names):
     """Query one time window; return {'requests':int, 'by_name':{scorer_name:pct}}.
     pct is 0..100; only scorers that produced a value appear (NA/errored excluded)."""
-    from galileo.metrics import Metrics
+    from splunk_ao.evaluators import Evaluators as Metrics
     mins = max(1, int((end - start).total_seconds() // 60))
-    resp = Metrics().query(project_id=pid, log_stream_id=lsid,
+    resp = Metrics().query(project_id=pid, agent_stream_id=lsid,
                            start_time=start, end_time=end, interval=mins)
     agg = (resp.to_dict() if hasattr(resp, 'to_dict') else resp).get('aggregate_metrics', {}) or {}
     picked = {}  # sid -> (name, value) — prefer the multijudge mean
@@ -1022,11 +1035,11 @@ def _galileo_live_scores(max_age=300):
     out = {'window_label': '24h', 'baseline_label': '14d', 'requests': 0,
            'baseline_requests': 0, 'quality': [], 'guardrail': [],
            'updated': None, 'console': None}
-    if os.environ.get('GALILEO_API_KEY'):
+    if _ao_enabled():
         try:
             from datetime import datetime, timedelta, timezone
-            from galileo.projects import get_project
-            from galileo.log_streams import get_log_stream
+            from splunk_ao.projects import get_project
+            from splunk_ao.agent_streams import get_agent_stream as get_log_stream
             p = get_project(name=GALILEO_PROJECT)
             ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
             pid, lsid = str(p.id), str(ls.id)
@@ -1068,13 +1081,13 @@ def _galileo_signals(max_age=1800):
     if c['data'] is not None and now - c['t'] < max_age:
         return c['data']
     out = {'signals': [], 'updated': None, 'console': None}
-    if os.environ.get('GALILEO_API_KEY'):
+    if _ao_enabled():
         try:
-            from galileo.metrics import Metrics
-            from galileo.projects import get_project
-            from galileo.log_streams import get_log_stream
-            from galileo.resources.api.trace import get_aggregated_trace_view_projects_project_id_traces_aggregated_post as agg
-            from galileo.resources.models.aggregated_trace_view_request import AggregatedTraceViewRequest
+            from splunk_ao.evaluators import Evaluators as Metrics
+            from splunk_ao.projects import get_project
+            from splunk_ao.agent_streams import get_agent_stream as get_log_stream
+            from splunk_ao.resources.api.trace import get_aggregated_trace_view_projects_project_id_traces_aggregated_post as agg
+            from splunk_ao.resources.models.aggregated_trace_view_request import AggregatedTraceViewRequest
             client = Metrics().config.api_client
             p = get_project(name=GALILEO_PROJECT)
             ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
@@ -1158,10 +1171,10 @@ def galileo_forward(entry):
     fail-open. Follows the manual GalileoLogger pattern the Galileo quickstart
     prescribes for Anthropic: start_trace -> add_llm_span/add_tool_span per
     turn -> conclude -> flush."""
-    if not os.environ.get('GALILEO_API_KEY') or os.environ.get('GALILEO_LOGGING_DISABLED'):
+    if not _ao_enabled() or os.environ.get('SPLUNK_AO_LOGGING_DISABLED'):
         return None
     try:
-        from galileo import GalileoLogger
+        from splunk_ao import SplunkAOLogger
     except Exception as e:
         print(f'galileo_forward: SDK unavailable ({e})', file=sys.stderr)
         return None
@@ -1176,7 +1189,7 @@ def galileo_forward(entry):
         tags = [f'flow:{flow}', f'status:{status}'] + ([f'trace:{trace_id[:16]}'] if trace_id else [])
         meta = {'flow': flow, 'ref': str(ref), 'status': status, 'aether_trace_id': trace_id or '',
                 'total_input_tokens': t['in_tokens'], 'total_output_tokens': t['out_tokens']}
-        logger = GalileoLogger(project=GALILEO_PROJECT, log_stream=GALILEO_LOG_STREAM)
+        logger = SplunkAOLogger(project=GALILEO_PROJECT, agent_stream=GALILEO_LOG_STREAM)
         # Group every run for this issue/PR into one Galileo session (created on
         # the first run for #ref, reused thereafter) so the whole lifecycle —
         # triage -> implement -> review — is one session in Galileo.
@@ -1233,7 +1246,7 @@ def galileo_forward(entry):
         # terminate() is the only thing that unregisters it. Without this, each
         # agent run leaked its tinyproxy sockets until the 256-FD soft limit
         # made accept() fail and the dashboard went dark.
-        if logger is not None:
+        if logger is not None and hasattr(logger, 'terminate'):
             try:
                 logger.terminate()
             except Exception as _te:

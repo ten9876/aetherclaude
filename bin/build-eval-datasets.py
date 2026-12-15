@@ -4,8 +4,9 @@
 Sources ground truth from the orchestrator's own action history
 (/Users/aetherclaude/data/issue-actions.db, table issue_actions) and fetches
 issue/PR content with `gh`. Emits JSONL datasets under .galileo/datasets/ and,
-with --push, uploads them as Galileo datasets (runs OUTSIDE the sandbox — needs
-GALILEO_API_KEY + gh; never invoked by the agent).
+with --push, uploads them as Splunk Agent Observability (Galileo) datasets
+(runs OUTSIDE the sandbox — needs SPLUNK_AO_O11Y_TOKEN + gh; never invoked by
+the agent).
 
 Flows / datasets:
   triage-cases     — issues + known-good classification/route + missing-info flag
@@ -150,13 +151,13 @@ DEMO = {
 
 
 def push_to_galileo(name, cases):
-    if not os.environ.get('GALILEO_API_KEY'):
-        print(f'  (skip push {name}: no GALILEO_API_KEY)'); return
+    if not os.environ.get('SPLUNK_AO_O11Y_TOKEN'):
+        print(f'  (skip push {name}: no SPLUNK_AO_O11Y_TOKEN)'); return
     try:
-        from galileo.datasets import create_dataset
+        from splunk_ao.datasets import create_dataset
         create_dataset(name=name, content=[{'input': json.dumps(c['input']),
                                             'expected': json.dumps(c['expected'])} for c in cases])
-        print(f'  pushed {name} → Galileo ({len(cases)} cases)')
+        print(f'  pushed {name} → Agent Observability ({len(cases)} cases)')
     except Exception as e:
         print(f'  push {name} failed: {e}', file=sys.stderr)
 

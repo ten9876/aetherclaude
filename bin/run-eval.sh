@@ -3,10 +3,11 @@
 # publish the results to Galileo + the dashboard Eval panel.
 #
 # Runs OUTSIDE the sandbox (as the dashboard/operator user): it needs `claude`,
-# the skill templates, GALILEO_API_KEY, and outbound to Anthropic + Galileo. It
-# is never invoked by run-agent.sh. Aggregates are POSTed (HMAC-signed) to the
-# dashboard's /api/eval-ingest as kind=experiment so the panel shows per-flow
-# scores; full per-case traces go to Galileo via run_experiment.
+# the skill templates, SPLUNK_AO_O11Y_TOKEN, and outbound to Anthropic and
+# Splunk Agent Observability (Galileo). It is never invoked by run-agent.sh.
+# Aggregates are POSTed (HMAC-signed) to the dashboard's /api/eval-ingest as
+# kind=experiment so the panel shows per-flow scores; full per-case traces go to
+# Agent Observability via run_experiment.
 #
 # Usage:
 #   run-eval.sh                     # all flows, live claude runner
@@ -49,7 +50,7 @@ SKILLS_DIR = os.environ['SKILLS_DIR']
 DASHBOARD = os.environ['DASHBOARD']
 ONLY = os.environ.get('ONLY_FLOW') or None
 SECRET = os.environ.get('WEBHOOK_SECRET', '')
-GALILEO_PROJECT = os.environ.get('GALILEO_PROJECT', 'aetherclaude')
+GALILEO_PROJECT = os.environ.get('SPLUNK_AO_PROJECT', 'aetherclaude')
 
 SKILL_FILE = {'triage': 'triage-issue', 'implement': 'implement-fix', 'review': 'review-pr'}
 
@@ -157,21 +158,22 @@ def score_review(out, exp):
 SCORERS = {'triage': score_triage, 'implement': score_implement, 'review': score_review}
 
 def try_galileo(flow, cases):
-    """Best-effort: log the experiment to Galileo. Never blocks scoring."""
-    if not os.environ.get('GALILEO_API_KEY'):
+    """Best-effort: log the experiment to Splunk Agent Observability (Galileo).
+    Never blocks scoring."""
+    if not os.environ.get('SPLUNK_AO_O11Y_TOKEN'):
         return
     try:
-        from galileo.experiments import run_experiment
-        # Prefix the experiment name with the (jefielde-prefixed) project so
-        # everything created on the shared multitenant instance stays namespaced.
+        from splunk_ao.experiments import run_experiment
+        # Prefix the experiment name with the project so everything this job
+        # creates stays namespaced.
         exp_name = f'{GALILEO_PROJECT}-{flow}'
         run_experiment(exp_name, project=GALILEO_PROJECT,
                        dataset=[{'input': json.dumps(c['input'])} for c in cases],
                        function=lambda inp: run_agent(flow, {'input': json.loads(inp['input']) if isinstance(inp, dict) else inp}),
                        metrics=[])
-        print(f'  logged experiment {exp_name} → Galileo')
+        print(f'  logged experiment {exp_name} → Agent Observability')
     except Exception as e:
-        print(f'  galileo experiment skipped: {e}', file=sys.stderr)
+        print(f'  Agent Observability experiment skipped: {e}', file=sys.stderr)
 
 def post_aggregate(flow, scores):
     body = json.dumps({'kind': 'experiment', 'flow': flow, 'status': 'ok', 'scores': scores}).encode()

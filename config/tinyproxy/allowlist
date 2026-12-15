@@ -42,3 +42,10 @@
 # grants it nothing.
 ^api\.multitenant\.galileocloud\.io$
 ^console\.multitenant\.galileocloud\.io$
+
+# Splunk Agent Observability (Galileo, realm us1). The trusted dashboard sends
+# agent-run traces and reads evaluator scores with SPLUNK_AO_O11Y_TOKEN; the
+# eval job runs experiments. The interactive `claude` child has no token, so
+# reachability alone grants it nothing.
+^app\.us1\.observability\.splunkcloud\.com$
+^ingest\.us1\.observability\.splunkcloud\.com$

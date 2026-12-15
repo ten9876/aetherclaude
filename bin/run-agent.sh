@@ -3391,6 +3391,7 @@ find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while read f; do
         -e "s/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g" \
         -e "s/sk-ant-[A-Za-z0-9-]\{20,\}/sk-ant-***/g" \
         -e "s/\(GALILEO_API_KEY[\"'= :]*\)[A-Za-z0-9_-]\{20,\}/\1***/g" \
+        -e "s/\(SPLUNK_AO_O11Y[A-Z_]*TOKEN[\"'= :]*\)[A-Za-z0-9_-]\{16,\}/\1***/g" \
         "$f" 2>/dev/null
 done
 

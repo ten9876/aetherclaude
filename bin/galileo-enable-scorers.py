@@ -1,51 +1,48 @@
 #!/usr/bin/env python3
-"""galileo-enable-scorers.py — turn on Galileo's live scorer set for agent runs.
+"""galileo-enable-scorers.py — turn on live evaluators for agent runs.
 
-The dashboard forwards every triage/implement/review run to Galileo as a trace
-(see galileo_forward in tetragon-dashboard.py). Enabling these scorers on the
-`agent-runs` log stream makes Galileo score each trace *server-side as it lands*
-— continuous evaluation, distinct from the nightly run-eval scorecard. Two
-groups:
+The dashboard forwards every triage/implement/review run to Splunk Agent
+Observability (Galileo, now part of Splunk Observability Cloud) as a trace in
+the agent-runs Agent Stream (see galileo_forward in tetragon-dashboard.py).
+Enabling evaluators on that stream scores each trace server-side as it lands —
+continuous evaluation, distinct from the nightly run-eval scorecard.
 
-  quality   — did the agent do a good job (follow instructions, make progress,
-              avoid tool errors)
-  guardrail — the security lens (prompt-injection attempts, PII in the input or
-              leaked in the output) — ties Galileo into AetherClaude's defense story
+Two groups:
+  guardrail — Splunk-hosted small models (Luna), no model key needed:
+              prompt injection and PII in inputs and outputs
+  quality   — LLM judges (instruction adherence, tool errors). These need an
+              LLM integration in Agent Observability (a provider API key), so
+              they are enabled only with SPLUNK_AO_LLM_EVALUATORS=1.
 
-All are `preset` scorers: they run on Galileo's Luna-2 eval models, so no
-per-metric LLM integration is needed. Idempotent + fail-open — safe to re-run
-(deploy/bootstrap calls it once) and never fatal if Galileo is unreachable.
-
-Env: GALILEO_API_KEY, GALILEO_PROJECT, GALILEO_LOG_STREAM, GALILEO_CONSOLE_URL
-(the SDK reads the instance from GALILEO_CONSOLE_URL). On the sandboxed box this
-must run with HTTPS_PROXY set (tinyproxy egress) — the dashboard/eval plists
-already provide it.
+Env: SPLUNK_AO_O11Y_TOKEN, SPLUNK_AO_REALM, SPLUNK_AO_PROJECT,
+SPLUNK_AO_AGENT_STREAM. On the sandboxed box this runs with HTTPS_PROXY set
+(tinyproxy egress), as the dashboard and eval plists provide. Best-effort:
+never fails the caller.
 """
 import os
 import sys
 
-# Quality — no ground truth required, tolerant of our trace shape.
-QUALITY = ['instruction_adherence', 'action_advancement_luna', 'tool_error_rate_luna']
-# Security guardrail — the injection + PII lens.
-GUARDRAIL = ['prompt_injection', 'input_pii', 'output_pii']
-SCORERS = QUALITY + GUARDRAIL
+GUARDRAIL = ['prompt_injection_luna', 'input_pii', 'output_pii']
+QUALITY = ['instruction_adherence', 'tool_error_rate']
 
 
 def main():
-    project = os.environ.get('GALILEO_PROJECT', 'jefielde-aetherclaude')
-    log_stream = os.environ.get('GALILEO_LOG_STREAM', 'agent-runs')
-    if not os.environ.get('GALILEO_API_KEY'):
-        print('galileo-enable-scorers: no GALILEO_API_KEY — skipping', file=sys.stderr)
+    project = os.environ.get('SPLUNK_AO_PROJECT', 'aetherclaude')
+    stream = os.environ.get('SPLUNK_AO_AGENT_STREAM', 'agent-runs')
+    if not os.environ.get('SPLUNK_AO_O11Y_TOKEN'):
+        print('galileo-enable-scorers: no SPLUNK_AO_O11Y_TOKEN — skipping', file=sys.stderr)
         return 0
+    evaluators = GUARDRAIL + (QUALITY if os.environ.get('SPLUNK_AO_LLM_EVALUATORS') == '1' else [])
     try:
-        from galileo.log_streams import enable_metrics
-        enable_metrics(project_name=project, log_stream_name=log_stream, metrics=SCORERS)
-        print(f'enabled {len(SCORERS)} scorers on {project}/{log_stream}:')
-        print(f'  quality:   {", ".join(QUALITY)}')
-        print(f'  guardrail: {", ".join(GUARDRAIL)}')
+        from splunk_ao.agent_streams import enable_evaluators
+        enable_evaluators(project_name=project, agent_stream_name=stream, metrics=evaluators)
+        print(f'enabled {len(evaluators)} evaluators on {project}/{stream}: {", ".join(evaluators)}')
+        if evaluators == GUARDRAIL:
+            print('  quality evaluators (LLM judges) off: set SPLUNK_AO_LLM_EVALUATORS=1 once an '
+                  'LLM integration exists')
         return 0
     except Exception as e:
-        # Fail-open: enabling scorers is best-effort setup, never a hard gate.
+        # Fail-open: enabling evaluators is best-effort setup, never a hard gate.
         print(f'galileo-enable-scorers: could not enable ({e})', file=sys.stderr)
         return 0
 
