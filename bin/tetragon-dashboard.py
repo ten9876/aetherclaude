@@ -3828,660 +3828,676 @@ def leaderboard_data():
         _leaderboard_cache.update(key=key, ts=time.time(), data=data)
         return data
 
+def _scan_rings_once(ring_stats):
+    """One pass of the ring scan, written into ring_stats, which is a private
+    copy: the scan reads files and databases and calls GitHub, so it runs
+    without the global lock and scan_rings publishes the result."""
+    # Ring 1: pf firewall (macOS) — read from root helper
+    try:
+        with open('/Users/aetherclaude/logs/pf-blocked-count') as pff:
+            ring_stats['r1_packets_blocked'] = int(pff.read().strip() or 0)
+    except: pass
+
+    # Agent service status
+    try:
+        agent_status = sh('pgrep -f run-agent.sh >/dev/null 2>&1 && echo active || echo inactive')
+        ring_stats['agent_running'] = agent_status.strip() == 'active'
+    except: ring_stats['agent_running'] = False
+
+    # Ring 2: tinyproxy — r2_allowed climbs live via tail_tinyproxy_log.
+    # r2_denied is DB-backed (rolling 24h) so the card reflects real
+    # blocked probes after a dashboard restart instead of resetting to
+    # 0 (the in-memory tail counter starts fresh each restart; allowed
+    # connections aren't persisted, so only denials are recoverable).
+    try:
+        _c2 = sqlite3.connect(EVENTS_DB, timeout=5)
+        ring_stats['r2_denied'] = _c2.execute(
+            _R2_DENIED_24H_SQL, _R2_EXPECTED_ARGS).fetchone()[0]
+        _c2.close()
+    except: pass
+
+    # Ring 3: OS isolation — count agent processes + eslogger events
+    try:
+        total_procs = int(sh("ps -ax | wc -l") or 0)
+        agent_procs = int(sh(f"ps -U {AETHERCLAUDE_UID} | wc -l") or 0)
+        ring_stats['r3_agent_procs'] = agent_procs
+        ring_stats['r3_total_procs'] = total_procs
+        # Count eslogger-captured events (EXEC, FORK, EXIT, etc.)
+        es_events = sum(1 for e in memory_buffer if e.get('source') == 'eslogger')
+        es_execs = sum(1 for e in memory_buffer if e.get('source') == 'eslogger' and e.get('type') == 'EXEC')
+        ring_stats['r3_es_events'] = es_events
+        ring_stats['r3_es_execs'] = es_execs
+    except: pass
+
+    # Ring 4: systemd — count sandboxed runs + uptime
+    try:
+        runs = sh("grep -c 'Agent run starting' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
+        ring_stats['r4_sandboxed_runs'] = int(runs) if runs.strip().isdigit() else 0
+        # Timer uptime
+        since = sh("stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
+        ring_stats['r4_timer_since'] = since[:16] if since else ''
+    except: pass
+
+    # Ring 6: Cisco Scanners (CodeGuard + MCP Scanner + Skill Scanner)
+    try:
+        if os.path.exists(MCP_SCAN_FILE):
+            with open(MCP_SCAN_FILE) as msf:
+                mcp_scan = json.load(msf)
+            results = mcp_scan.get('scan_results', [])
+            ring_stats['r6_mcp_tools_scanned'] = len(results)
+            ring_stats['r6_mcp_threats'] = sum(1 for r in results if not r.get('is_safe', True))
+
+            # Build the per-tool detail list shown in the modal.
+            mcp_details = []
+            for r in results:
+                detail = {'name': r.get('tool_name', '?'), 'safe': r.get('is_safe', True)}
+                if not r.get('is_safe', True):
+                    for analyzer, finding in r.get('findings', {}).items():
+                        detail['severity'] = finding.get('severity', 'HIGH')
+                        threats = finding.get('threats', {}).get('items', [])
+                        if threats:
+                            detail['threat'] = threats[0].get('technique_name', 'Unknown threat')
+                mcp_details.append(detail)
+            ring_stats['r6_mcp_details'] = mcp_details
+
+            # Persist + emit only when the JSON file's mtime changed
+            # (i.e. the orchestrator just produced a fresh scan).
+            global _last_mcp_mtime
+            mcp_mtime = os.path.getmtime(MCP_SCAN_FILE)
+            if mcp_mtime != _last_mcp_mtime:
+                _last_mcp_mtime = mcp_mtime
+                try:
+                    dbc = sqlite3.connect(EVENTS_DB)
+                    for r in results:
+                        sev = 'SAFE'
+                        threat = ''
+                        analyzer = ''
+                        for aname, finding in r.get('findings', {}).items():
+                            analyzer = aname
+                            if not r.get('is_safe', True):
+                                sev = finding.get('severity', 'HIGH')
+                                threats = finding.get('threats', {}).get('items', [])
+                                if threats:
+                                    threat = threats[0].get('technique_name', '')
+                        dbc.execute('INSERT INTO mcp_scan_results (tool_name, tool_description, is_safe, severity, threat_name, threat_summary, analyzer) VALUES (?,?,?,?,?,?,?)',
+                            (r.get('tool_name',''), r.get('tool_description',''), r.get('is_safe',True),
+                             sev, threat, r.get('findings',{}).get(analyzer,{}).get('threat_summary',''), analyzer))
+                    dbc.commit(); dbc.close()
+                except: pass
+                # Inject one SCAN event per tool into the event stream
+                for detail in mcp_details:
+                    sev = 'SAFE' if detail.get('safe') else detail.get('severity', 'HIGH')
+                    entry = {
+                        'time': now_utc_iso(),
+                        'type': 'SCAN',
+                        'uid': 965,
+                        'binary': 'mcp-scanner',
+                        'args': f"{detail['name']}: {sev}" + (f" — {detail.get('threat','')}" if not detail.get('safe') else ''),
+                        'policy': 'mcp-scanner' if not detail.get('safe') else '',
+                        'is_agent': True,
+                        'source': 'mcp-scan'
+                    }
+                    # Dedup against the last 50 buffered events to avoid
+                    # spamming the stream when the watcher re-reads the
+                    # same file before mtime changes again.
+                    if not any(e.get('source') == 'mcp-scan' and e.get('args','').startswith(detail['name']) for e in list(memory_buffer)[-50:]):
+                        append_event(entry)
+        else:
+            # Scanner JSON missing — fall back to whatever's already
+            # in the DB so the ring counter stays accurate. No new
+            # SCAN events emitted in this branch (nothing to emit).
+            dbc = sqlite3.connect(EVENTS_DB)
+            ring_stats['r6_mcp_tools_scanned'] = dbc.execute('SELECT COUNT(DISTINCT tool_name) FROM mcp_scan_results').fetchone()[0]
+            ring_stats['r6_mcp_threats'] = dbc.execute("SELECT COUNT(DISTINCT tool_name) FROM mcp_scan_results WHERE is_safe=0").fetchone()[0]
+            dbc.close()
+    except: pass
+
+    # ── Prompt scan ingestion (parallel to MCP scan above) ──
+    # Reads /Users/aetherclaude/logs/prompt-scan-latest.json (written
+    # by the orchestrator's Prompt Scanner pre-flight via
+    # scan-prompts-pd.py). On mtime change: persist per-prompt rows
+    # to prompt_scan_results and emit one SCAN event per prompt
+    # (source=prompt-scan) so the dashboard's [Scan] filter shows
+    # them alongside MCP findings.
+    try:
+        prompt_scan_file = os.path.join(
+            os.path.dirname(MCP_SCAN_FILE), 'prompt-scan-latest.json')
+        if os.path.exists(prompt_scan_file):
+            with open(prompt_scan_file) as psf:
+                prompt_scan = json.load(psf)
+            prompt_results = prompt_scan.get('scan_results', [])
+            ring_stats['r6_prompts_scanned'] = len(prompt_results)
+            ring_stats['r6_prompt_threats'] = sum(
+                1 for r in prompt_results if not r.get('is_safe', True))
+            ring_stats['r6_prompt_advisory'] = sum(
+                r.get('advisory_hardening_findings', 0) for r in prompt_results)
+
+            global _last_prompt_scan_mtime
+            psm = os.path.getmtime(prompt_scan_file)
+            if psm != _last_prompt_scan_mtime:
+                _last_prompt_scan_mtime = psm
+                try:
+                    dbc = sqlite3.connect(EVENTS_DB)
+                    for r in prompt_results:
+                        findings = r.get('findings', {}) or {}
+                        analyzers = ','.join(sorted(findings.keys())) or ''
+                        summary = next(
+                            (v.get('threat_summary', '') for v in findings.values()),
+                            '')
+                        pname = r.get('prompt_name', '')
+                        dbc.execute(
+                            'INSERT INTO prompt_scan_results '
+                            '(prompt_name, is_safe, advisory_findings, analyzers, threat_summary) '
+                            'VALUES (?,?,?,?,?)',
+                            (pname, r.get('is_safe', True),
+                             r.get('advisory_hardening_findings', 0),
+                             analyzers, summary))
+                        # Flatten each analyzer's threats.items[] into prompt_findings rows
+                        for analyzer_key, analyzer_data in findings.items():
+                            is_advisory = (analyzer_key == 'promptdefense_analyzer')
+                            items = ((analyzer_data or {}).get('threats') or {}).get('items') or []
+                            for item in items:
+                                dbc.execute(
+                                    'INSERT INTO prompt_findings '
+                                    '(prompt_name, analyzer, technique_name, severity, summary, is_advisory) '
+                                    'VALUES (?,?,?,?,?,?)',
+                                    (pname, analyzer_key,
+                                     item.get('technique_name', '') or '',
+                                     item.get('severity', '') or '',
+                                     item.get('summary', '') or '',
+                                     is_advisory))
+                    dbc.commit(); dbc.close()
+                except: pass
+                for r in prompt_results:
+                    pname = r.get('prompt_name', '?')
+                    safe = r.get('is_safe', True)
+                    advisory = r.get('advisory_hardening_findings', 0)
+                    args = (f"{pname}: SAFE" if safe
+                            else f"{pname}: UNSAFE — {next((v.get('threat_summary','') for v in (r.get('findings') or {}).values()), '')}")
+                    if advisory:
+                        args += f"  ({advisory} advisory)"
+                    entry = {
+                        'time': now_utc_iso(),
+                        'type': 'SCAN',
+                        'uid': 965,
+                        'binary': 'prompt-scanner',
+                        'args': args,
+                        'policy': '' if safe else 'prompt-scanner',
+                        'is_agent': True,
+                        'source': 'prompt-scan',
+                    }
+                    if not any(
+                        e.get('source') == 'prompt-scan'
+                        and e.get('args', '').startswith(pname)
+                        for e in list(memory_buffer)[-50:]
+                    ):
+                        append_event(entry)
+    except: pass
+
+    try:
+        # Skill scanner — event-driven (file-mtime gated). Only
+        # invokes skill-scanner when a .md file in ~/skills/ has
+        # actually changed since last scan; ring counters and
+        # persisted rows survive between events. First dashboard
+        # cycle still triggers a scan because _last_skills_mtime=0.
+        # Cuts ~5,760 unnecessary scanner exec/day.
+        skills_dir = '/Users/aetherclaude/skills'
+        workspace_cmds = '/Users/aetherclaude/workspace/AetherSDR/.claude/commands'
+        global _last_skills_mtime
+
+        if os.path.isdir(skills_dir):
+            files = [f for f in os.listdir(skills_dir) if f.endswith('.md')]
+            skills_scanned = len(files)
+            max_file_mtime = max(
+                (os.path.getmtime(os.path.join(skills_dir, f)) for f in files),
+                default=0,
+            )
+            # Catch additions/removals via dir mtime
+            current_mtime = max(max_file_mtime, os.path.getmtime(skills_dir))
+
+            if current_mtime > _last_skills_mtime:
+                _last_skills_mtime = current_mtime
+                scan_out = sh(f"skill-scanner scan {skills_dir} --lenient --format json 2>/dev/null")
+                skill_results = []
+                if scan_out:
+                    try:
+                        parsed = json.loads(scan_out)
+                        if isinstance(parsed, dict) and parsed.get('status') == 'skipped':
+                            skill_results = []
+                        else:
+                            skill_results = parsed if isinstance(parsed, list) else [parsed]
+                    except: skill_results = []
+                total_findings = sum(
+                    r.get('findings_count', 0)
+                    for r in skill_results if isinstance(r, dict)
+                )
+                ring_stats['r6_skills_scanned'] = skills_scanned
+                ring_stats['r6_skill_findings'] = total_findings
+                ring_stats['r6_skill_status'] = (
+                    f'{skills_scanned} skills scanned' if total_findings == 0
+                    else f'{total_findings} findings in {skills_scanned} skills'
+                )
+                # Persist this scan-run's rows
+                if skill_results:
+                    try:
+                        dbc = sqlite3.connect(EVENTS_DB)
+                        for r in skill_results:
+                            for f in r.get('findings', []):
+                                dbc.execute(
+                                    'INSERT INTO skill_scan_results (skill_name, is_safe, max_severity, findings_count, finding_id, finding_severity, finding_title, finding_description, finding_remediation, analyzers) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                    (r.get('skill_name',''), r.get('is_safe',True), r.get('max_severity',''),
+                                     r.get('findings_count',0), f.get('rule_id',''), f.get('severity',''),
+                                     f.get('title',''), f.get('description',''), f.get('remediation',''),
+                                     ','.join(r.get('analyzers_used',[]))))
+                            if not r.get('findings'):
+                                dbc.execute(
+                                    'INSERT INTO skill_scan_results (skill_name, is_safe, max_severity, findings_count, finding_id, finding_severity, finding_title, analyzers) VALUES (?,?,?,?,?,?,?,?)',
+                                    (r.get('skill_name',''), r.get('is_safe',True), r.get('max_severity','SAFE'),
+                                     0, '', 'SAFE', 'No findings', ','.join(r.get('analyzers_used',[]))))
+                        dbc.commit(); dbc.close()
+                    except: pass
+                # Emit one SCAN event per real scan event
+                sev = 'SAFE' if total_findings == 0 else 'HIGH'
+                entry = {
+                    'time': now_utc_iso(),
+                    'type': 'SCAN', 'uid': 965, 'binary': 'skill-scanner',
+                    'args': ring_stats['r6_skill_status'],
+                    'policy': '' if sev == 'SAFE' else 'skill-scanner',
+                    'is_agent': True, 'source': 'skill-scan',
+                }
+                append_event(entry)
+            else:
+                # No file change — keep counters from last real scan
+                ring_stats.setdefault('r6_skills_scanned', skills_scanned)
+                ring_stats.setdefault('r6_skill_findings', 0)
+                ring_stats.setdefault('r6_skill_status', f'{skills_scanned} skills scanned')
+        else:
+            ring_stats['r6_skill_status'] = 'no skills dir'
+
+        # Cheap directory listing — keep running every cycle so an
+        # injected skill is caught immediately.
+        injected_files = []
+        if os.path.isdir(workspace_cmds):
+            injected_files = [f for f in os.listdir(workspace_cmds) if f.endswith('.md')]
+        ring_stats['r6_skill_injected'] = len(injected_files) > 0
+        ring_stats['r6_skill_injected_count'] = len(injected_files)
+        ring_stats['r6_skill_injected_files'] = injected_files
+    except Exception as _e:
+        ring_stats['r6_skill_status'] = f'error: {_e}'
+
+    # AIBOM: read C++ AI Bill of Materials
+    try:
+        aibom_file = '/Users/aetherclaude/logs/aibom-latest.json'
+        if os.path.exists(aibom_file):
+            with open(aibom_file) as af:
+                aibom = json.load(af)
+            summary = aibom.get('aibom_analysis', {}).get('summary', {})
+            ring_stats['r6_aibom_components'] = summary.get('total_components', 0)
+            ring_stats['r6_aibom_models'] = summary.get('total_model_files', 0)
+            ring_stats['r6_aibom_neural'] = summary.get('has_neural_components', False)
+            ring_stats['r6_aibom_scanner_version'] = aibom.get('version', '1.0.0')
+            ring_stats['r6_aibom_vulns'] = summary.get('vulnerabilities_found', 0)
+            # Persist to DB if file changed
+            global _last_aibom_mtime
+            aibom_mtime = os.path.getmtime(aibom_file)
+            if aibom_mtime != _last_aibom_mtime:
+                _last_aibom_mtime = aibom_mtime
+                try:
+                    dbc = sqlite3.connect(EVENTS_DB)
+                    for c in aibom.get('aibom_analysis', {}).get('components', []):
+                        dbc.execute('INSERT INTO aibom_components (name, category, description, detection, location, evidence) VALUES (?,?,?,?,?,?)',
+                            (c.get('name',''), c.get('category',''), c.get('description',''),
+                             c.get('detection',''), c.get('location',''), c.get('evidence','')))
+                        for v in c.get('vulnerabilities', []) or []:
+                            dbc.execute(
+                                'INSERT INTO aibom_vulnerabilities (component_name, purl, vuln_id, severity, score, summary, refs_json) VALUES (?,?,?,?,?,?,?)',
+                                (c.get('name',''), c.get('purl',''), v.get('id',''),
+                                 v.get('severity','UNKNOWN'), v.get('score'),
+                                 v.get('summary',''), json.dumps(v.get('references', []))))
+                    dbc.commit(); dbc.close()
+                except: pass
+    except: pass
+
+    # Antares Detector: read the latest localization verdict.
+    try:
+        ant_file = '/Users/aetherclaude/logs/antares-latest.json'
+        if os.path.exists(ant_file):
+            with open(ant_file) as af:
+                ant = json.load(af)
+            cands = ant.get('candidates', []) or []
+            ring_stats['r6_antares_candidates'] = len(cands)
+            ring_stats['r6_antares_verdict'] = ant.get('verdict', '')
+            ring_stats['r6_antares_last_issue'] = ant.get('issue', '')
+            global _last_antares_mtime
+            ant_mtime = os.path.getmtime(ant_file)
+            if ant_mtime != _last_antares_mtime:
+                _last_antares_mtime = ant_mtime
+                try:
+                    dbc = sqlite3.connect(EVENTS_DB)
+                    issue = str(ant.get('issue', ''))
+                    # The detector re-runs on EVERY issue/PR event, so
+                    # the same issue's identical candidates would stack
+                    # up in the panel. Keep only the LATEST scan per
+                    # issue: drop this issue's prior rows before
+                    # inserting. (issue_number is always set — a real #
+                    # or 'sweep'.)
+                    if issue:
+                        dbc.execute('DELETE FROM detector_findings WHERE issue_number=?', (issue,))
+                    if cands:
+                        # Per-file reasons (detector >= 2026-07-29)
+                        # win over the run-level rationale so each
+                        # row explains ITS file, not the run.
+                        reasons = ant.get('candidate_reasons') or {}
+                        seen, rank = set(), 0
+                        for fp in cands:
+                            if not fp or fp in seen:
+                                continue  # collapse within-scan dupes
+                            seen.add(fp); rank += 1
+                            dbc.execute(
+                                'INSERT INTO detector_findings (issue_number, cwe, verdict, file_path, rank, rationale, commands_used, trace_id) '
+                                'VALUES (?,?,?,?,?,?,?,?)',
+                                (issue, ant.get('cwe', ''), ant.get('verdict', ''), fp, rank,
+                                 reasons.get(fp) or ant.get('rationale', ''),
+                                 ant.get('commands_used', 0),
+                                 ant.get('trace_id', '')))
+                    else:
+                        # record clean/no-candidate runs too (file_path NULL)
+                        dbc.execute(
+                            'INSERT INTO detector_findings (issue_number, cwe, verdict, commands_used, trace_id) '
+                            'VALUES (?,?,?,?,?)',
+                            (issue, ant.get('cwe', ''), ant.get('verdict', ''),
+                             ant.get('commands_used', 0), ant.get('trace_id', '')))
+                    dbc.commit(); dbc.close()
+                except: pass
+    except: pass
+
+    # Ring 6: CodeGuard. Gate runs and blocks come from
+    # validation.log (only the Validation Gate writes there);
+    # finding counts come from codeguard_findings, the one table
+    # both scan paths write — the gate (source='agent') and PR
+    # review (source='pr'). PR scans never touch validation.log,
+    # so counting findings from the log misses all of them.
+    #
+    # r6_findings is the total the scanner tile reports: the last
+    # RESULT_RETENTION_DAYS days (older rows are pruned).
+    # r6_findings_24h feeds compute_posture, which re-derives every
+    # status from 24h windows, and counts gate findings only: a PR
+    # finding is about a contributor's code, not the agent's, and
+    # PR scans are advisory by design.
+    try:
+        scanned = blocked = 0
+        for vline in open(VALIDATION_LOG):
+            if 'Running CodeGuard' in vline: scanned += 1
+            if 'BLOCKED: CodeGuard' in vline: blocked += 1
+        ring_stats['r6_files_scanned'] = scanned
+        ring_stats['r6_blocked'] = blocked
+    except: pass
+    try:
+        cgc = sqlite3.connect(EVENTS_DB, timeout=10)
+        try:
+            total, pr_total, agent_24h, pr_24h = cgc.execute(
+                "SELECT COUNT(*), "
+                "SUM(source='pr'), "
+                "SUM(COALESCE(source,'agent')!='pr' AND scan_time>=datetime('now','-24 hours')), "
+                "SUM(source='pr' AND scan_time>=datetime('now','-24 hours')) "
+                "FROM codeguard_findings").fetchone()
+        finally:
+            cgc.close()
+        ring_stats['r6_findings'] = total or 0
+        ring_stats['r6_pr_findings'] = pr_total or 0
+        ring_stats['r6_findings_24h'] = agent_24h or 0
+        ring_stats['r6_pr_findings_24h'] = pr_24h or 0
+    except: pass
+
+    # Ring 5: Claude Code permissions
+    try:
+        with open('/Users/aetherclaude/.claude/settings.json') as f:
+            s = json.load(f)
+            ring_stats['r5_denied_tools'] = len(s.get('permissions', {}).get('deny', []))
+    except: pass
+
+    # Ring 7: MCP stats from audit log
+    try:
+        total = blocked = rate_limited = 0
+        mcp_breakdown = {}
+        with open(MCP_AUDIT_LOG) as f:
+            for line in f:
+                total += 1
+                if 'BLOCKED' in line: blocked += 1
+                if 'RATE LIMITED' in line: rate_limited += 1
+                try:
+                    d = json.loads(line)
+                    op = d.get('operation', '?')
+                    mcp_breakdown[op] = mcp_breakdown.get(op, 0) + 1
+                except: pass
+        ring_stats['r7_mcp_ops'] = total
+        ring_stats['r7_blocked'] = blocked
+        ring_stats['r7_rate_limited'] = rate_limited
+        ring_stats['r7_mcp_breakdown'] = mcp_breakdown
+        ring_stats['r7_reads'] = sum(v for k,v in mcp_breakdown.items() if k.startswith(('read_','list_','get_','search_')))
+        ring_stats['r7_writes'] = sum(v for k,v in mcp_breakdown.items() if k.startswith(('comment_','create_')))
+    except: pass
+
+    # Ring 7: Parse orchestrator log for stats
+    try:
+        dbc = sqlite3.connect(EVENTS_DB)
+        v_passed = dbc.execute("SELECT COUNT(*) FROM validation_runs WHERE result='PASSED'").fetchone()[0]
+        v_failed = dbc.execute("SELECT COUNT(*) FROM validation_runs WHERE result='FAILED'").fetchone()[0]
+        dbc.close()
+        ring_stats['r8_validation_checks'] = v_passed + v_failed
+        ring_stats['r8_validation_passed'] = v_passed
+        ring_stats['r8_validation_failed'] = v_failed
+    except: pass
+
+    # Ring 9: PR stats from GitHub via app token
+    try:
+        import urllib.request
+        token = sh('HTTPS_PROXY=http://127.0.0.1:8888 /Users/aetherclaude/bin/github-app-token.sh')
+        bot_logins = os.environ.get('BOT_USERNAME', 'aethersdr-agent[bot]')
+        if token:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': 'http://127.0.0.1:8888'}))
+            hdrs = {'Authorization': f'token {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'AetherClaude-Dashboard'}
+            # Agent PR stats via the Search API (throttled 60s — 30/min
+            # limit). Exact total_counts by author, so the agent's older
+            # merged PRs never fall off a fetched page: the previous
+            # `state=closed&sort=updated&per_page=100` + local-login
+            # filter silently decayed to 0 as community PR traffic pushed
+            # the agent's PRs past page 1. Values persist in ring_stats
+            # between throttled fetches; a failed search keeps the prior.
+            if time.time() - _pr_last_fetch[0] >= 60:
+                _pr_last_fetch[0] = time.time()
+                import urllib.parse
+                app_slug = os.environ.get('AGENT_APP_SLUG') or bot_logins.replace('[bot]', '')
+                def _pr_search(scope, want):
+                    q = f'repo:aethersdr/AetherSDR type:pr {scope} author:app/{app_slug}'
+                    url = ('https://api.github.com/search/issues?q=' + urllib.parse.quote(q) +
+                           f'&per_page={want}&sort=updated&order=desc')
+                    try:
+                        with opener.open(urllib.request.Request(url, headers=hdrs), timeout=10) as _r:
+                            d = json.loads(_r.read().decode())
+                        return int(d.get('total_count', 0) or 0), (d.get('items') or [])
+                    except Exception:
+                        return None, []
+                n_merged, merged_items = _pr_search('is:merged', 20)
+                n_rejected, rej_items = _pr_search('is:closed is:unmerged', 20)
+                n_open, open_items = _pr_search('is:open', 100)
+                if None not in (n_merged, n_rejected, n_open):
+                    ring_stats['r9_prs_open'] = n_open
+                    ring_stats['r9_prs_merged'] = n_merged
+                    ring_stats['r9_prs_rejected'] = n_rejected
+                    ring_stats['r9_prs_total'] = n_open + n_merged + n_rejected
+                    ring_stats['r9_pr_details'] = {
+                        'open': [{'number': p['number'], 'title': p['title'], 'draft': p.get('draft', False)} for p in open_items],
+                        'merged': [{'number': p['number'], 'title': p['title']} for p in merged_items],
+                        'rejected': [{'number': p['number'], 'title': p['title']} for p in rej_items],
+                    }
+            # GitHub Actions CI runs (Run Success modal). Throttled
+            # to every ~60s (like the r9 PR search above) — CI results
+            # don't change faster than this. Compact fields only; rides
+            # /api/events via ring_stats like r9_pr_details.
+            if time.time() - _ci_last_fetch[0] >= 60:
+                try:
+                    req_ci = urllib.request.Request(
+                        'https://api.github.com/repos/aethersdr/AetherSDR/actions/runs?per_page=40', headers=hdrs)
+                    with opener.open(req_ci, timeout=10) as _r:
+                        wf = json.loads(_r.read().decode()).get('workflow_runs', [])
+                    ring_stats['ci_runs'] = [{
+                        'name': w.get('name', ''),
+                        'title': (w.get('display_title') or '')[:80],
+                        'branch': w.get('head_branch', ''),
+                        'status': w.get('status', ''),
+                        'conclusion': w.get('conclusion'),
+                        'created_at': w.get('created_at', ''),
+                        'url': w.get('html_url', ''),
+                    } for w in wf if w.get('event') != 'workflow_run'][:30]
+                    _ci_last_fetch[0] = time.time()
+                except: pass
+    except: pass
+
+    # Read issue pipeline state from DB (no GitHub API needed)
+    try:
+        dbc = sqlite3.connect(ISSUE_ACTIONS_DB)
+        rows = dbc.execute("""
+            SELECT ia.issue_number, ia.state, ia.outcome, ia.action, ia.detail, ia.created_at || '.000Z'
+            FROM issue_actions ia
+            INNER JOIN (
+                SELECT issue_number, MAX(id) as max_id
+                FROM issue_actions GROUP BY issue_number
+            ) latest ON ia.issue_number=latest.issue_number AND ia.id=latest.max_id
+            ORDER BY ia.id DESC LIMIT 30
+        """).fetchall()
+        dbc.close()
+        ring_stats['r9_issue_details'] = [
+            {'number': r[0], 'state': r[1], 'outcome': r[2],
+             'last_action': r[3], 'detail': r[4] or '', 'last_seen': r[5]}
+            for r in rows
+        ]
+    except: pass
+
+    # Fetch recent discussions
+    try:
+        if token:
+            gql_body = json.dumps({'query': 'query{repository(owner:"aethersdr",name:"AetherSDR"){discussions(first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title category{name} comments{totalCount}}}}}'}).encode()
+            req_d = urllib.request.Request(
+                'https://api.github.com/graphql', data=gql_body,
+                headers={'Authorization': f'bearer {token}', 'Content-Type': 'application/json', 'User-Agent': 'AetherClaude-Dashboard'})
+            with opener.open(req_d, timeout=10) as _r:
+                disc_out = _r.read().decode()
+            disc_data = json.loads(disc_out)
+            nodes = disc_data.get('data', {}).get('repository', {}).get('discussions', {}).get('nodes', [])
+            ring_stats['r9_discussion_details'] = [{'number': d['number'], 'title': d['title'], 'category': d.get('category',{}).get('name',''), 'comments': d.get('comments',{}).get('totalCount',0)} for d in nodes if d.get('comments',{}).get('totalCount',0) > 0][:20]
+    except: pass
+
+    # Recent activity: parse MCP audit for agent interactions
+    try:
+        recent = []
+        with open(MCP_AUDIT_LOG) as af:
+            for aline in af:
+                try:
+                    ad = json.loads(aline)
+                    op = ad.get('operation', '')
+                    ts = ad.get('timestamp', '')
+                    try:
+                        result = json.loads(ad.get('result', '{}'))
+                    except:
+                        result = {}
+                    url = result.get('url', result.get('html_url', ''))
+                    # Redact any auth headers in result data
+                    for k in list(result.keys()):
+                        if isinstance(result[k], str):
+                            result[k] = re.sub(r'Authorization: (token|Bearer) [A-Za-z0-9_-]+', 'Authorization: \\1 ***', result[k])
+                    num = result.get('number', '')
+                    labels = {
+                        'comment_on_issue': 'Commented on issue',
+                        'create_pull_request': 'Created PR',
+                        'comment_on_discussion': 'Replied to discussion',
+                        'read_discussion': 'Read discussion',
+                        'read_issue': 'Read issue',
+                        'search_issues': 'Searched issues',
+                        'create_pr_review': 'Reviewed PR',
+                        'list_open_prs': 'Listed PRs',
+                        'get_check_runs': 'Checked CI',
+                    }
+                    label = labels.get(op, op)
+                    # Extract number from result or from the operation endpoint
+                    if not num:
+                        ep = ad.get('operation', '')
+                        m2 = re.search(r'/issues/(\d+)|/pulls/(\d+)|/discussions/(\d+)', ep)
+                        if m2:
+                            num = m2.group(1) or m2.group(2) or m2.group(3)
+                        # Also check args_data if present
+                        args_data = ad.get('args_data', {})
+                        if isinstance(args_data, dict):
+                            num = str(args_data.get('issue_number', args_data.get('pr_number', args_data.get('discussion_number', num or ''))))
+                    write_ops = ('comment_on_issue', 'create_pull_request', 'create_pr_review', 'comment_on_discussion')
+                    if (url or num) and op in write_ops:
+                        # Construct a GitHub link when the result has
+                        # none (PR reviews return {id,state} — no
+                        # html_url), picking the right path from the op.
+                        if op in ('create_pr_review', 'create_pull_request'):
+                            ghpath = 'pull'
+                        elif op == 'comment_on_discussion':
+                            ghpath = 'discussions'
+                        else:
+                            ghpath = 'issues'
+                        link = url
+                        if not link and num:
+                            link = f'https://github.com/aethersdr/AetherSDR/{ghpath}/{num}'
+                            rid = result.get('id') if isinstance(result, dict) else ''
+                            if op == 'create_pr_review' and rid:
+                                link += f'#pullrequestreview-{rid}'
+                        recent.append({'op': label, 'url': url, 'link': link,
+                                       'num': str(num), 'trace_id': ad.get('trace_id', ''),
+                                       'time': coerce_ms_iso(ts)})
+                except:
+                    pass
+        ring_stats['recent_activity'] = recent[-20:]
+    except:
+        pass
+
+    # Parse orchestrator log for issue titles
+    try:
+        import re
+        issue_titles = {}
+        with open(ORCHESTRATOR_LOG) as of:
+            for oline in of:
+                # Legacy format ("Processing issue #N: <title>").
+                m = re.search(r'Processing issue #(\d+): (.+)', oline)
+                if m:
+                    issue_titles[m.group(1)] = m.group(2)
+                # Current format ("Issue #N (<title>) — state: …").
+                m = re.search(r'Issue #(\d+) \(([^)]+)\)', oline)
+                if m:
+                    issue_titles[m.group(1)] = m.group(2)
+                m = re.search(r'Responding to discussion #(\d+): (.+)', oline)
+                if m:
+                    issue_titles['d' + m.group(1)] = m.group(2)
+                # PR review lines carry the PR title too (shared by
+                # number space with issues for the activity markers).
+                m = re.search(r'Reviewing PR #(\d+): (.+?) by @', oline)
+                if m:
+                    issue_titles[m.group(1)] = m.group(2)
+        ring_stats['issue_titles'] = issue_titles
+    except:
+        pass
+
+
 def scan_rings():
-    """Periodically refresh ring status from system state."""
+    """Periodically refresh ring status from system state. Each pass scans a
+    private copy of ring_stats without the global lock (it reads files and
+    databases and calls GitHub, which used to hold every request waiting),
+    then publishes the keys the pass changed under a short lock. Counters
+    other threads bump meanwhile are kept."""
     while True:
         try:
             with lock:
-                # Ring 1: pf firewall (macOS) — read from root helper
-                try:
-                    with open('/Users/aetherclaude/logs/pf-blocked-count') as pff:
-                        ring_stats['r1_packets_blocked'] = int(pff.read().strip() or 0)
-                except: pass
-
-                # Agent service status
-                try:
-                    agent_status = sh('pgrep -f run-agent.sh >/dev/null 2>&1 && echo active || echo inactive')
-                    ring_stats['agent_running'] = agent_status.strip() == 'active'
-                except: ring_stats['agent_running'] = False
-
-                # Ring 2: tinyproxy — r2_allowed climbs live via tail_tinyproxy_log.
-                # r2_denied is DB-backed (rolling 24h) so the card reflects real
-                # blocked probes after a dashboard restart instead of resetting to
-                # 0 (the in-memory tail counter starts fresh each restart; allowed
-                # connections aren't persisted, so only denials are recoverable).
-                try:
-                    _c2 = sqlite3.connect(EVENTS_DB, timeout=5)
-                    ring_stats['r2_denied'] = _c2.execute(
-                        _R2_DENIED_24H_SQL, _R2_EXPECTED_ARGS).fetchone()[0]
-                    _c2.close()
-                except: pass
-
-                # Ring 3: OS isolation — count agent processes + eslogger events
-                try:
-                    total_procs = int(sh("ps -ax | wc -l") or 0)
-                    agent_procs = int(sh(f"ps -U {AETHERCLAUDE_UID} | wc -l") or 0)
-                    ring_stats['r3_agent_procs'] = agent_procs
-                    ring_stats['r3_total_procs'] = total_procs
-                    # Count eslogger-captured events (EXEC, FORK, EXIT, etc.)
-                    es_events = sum(1 for e in memory_buffer if e.get('source') == 'eslogger')
-                    es_execs = sum(1 for e in memory_buffer if e.get('source') == 'eslogger' and e.get('type') == 'EXEC')
-                    ring_stats['r3_es_events'] = es_events
-                    ring_stats['r3_es_execs'] = es_execs
-                except: pass
-
-                # Ring 4: systemd — count sandboxed runs + uptime
-                try:
-                    runs = sh("grep -c 'Agent run starting' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
-                    ring_stats['r4_sandboxed_runs'] = int(runs) if runs.strip().isdigit() else 0
-                    # Timer uptime
-                    since = sh("stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
-                    ring_stats['r4_timer_since'] = since[:16] if since else ''
-                except: pass
-
-                # Ring 6: Cisco Scanners (CodeGuard + MCP Scanner + Skill Scanner)
-                try:
-                    if os.path.exists(MCP_SCAN_FILE):
-                        with open(MCP_SCAN_FILE) as msf:
-                            mcp_scan = json.load(msf)
-                        results = mcp_scan.get('scan_results', [])
-                        ring_stats['r6_mcp_tools_scanned'] = len(results)
-                        ring_stats['r6_mcp_threats'] = sum(1 for r in results if not r.get('is_safe', True))
-
-                        # Build the per-tool detail list shown in the modal.
-                        mcp_details = []
-                        for r in results:
-                            detail = {'name': r.get('tool_name', '?'), 'safe': r.get('is_safe', True)}
-                            if not r.get('is_safe', True):
-                                for analyzer, finding in r.get('findings', {}).items():
-                                    detail['severity'] = finding.get('severity', 'HIGH')
-                                    threats = finding.get('threats', {}).get('items', [])
-                                    if threats:
-                                        detail['threat'] = threats[0].get('technique_name', 'Unknown threat')
-                            mcp_details.append(detail)
-                        ring_stats['r6_mcp_details'] = mcp_details
-
-                        # Persist + emit only when the JSON file's mtime changed
-                        # (i.e. the orchestrator just produced a fresh scan).
-                        global _last_mcp_mtime
-                        mcp_mtime = os.path.getmtime(MCP_SCAN_FILE)
-                        if mcp_mtime != _last_mcp_mtime:
-                            _last_mcp_mtime = mcp_mtime
-                            try:
-                                dbc = sqlite3.connect(EVENTS_DB)
-                                for r in results:
-                                    sev = 'SAFE'
-                                    threat = ''
-                                    analyzer = ''
-                                    for aname, finding in r.get('findings', {}).items():
-                                        analyzer = aname
-                                        if not r.get('is_safe', True):
-                                            sev = finding.get('severity', 'HIGH')
-                                            threats = finding.get('threats', {}).get('items', [])
-                                            if threats:
-                                                threat = threats[0].get('technique_name', '')
-                                    dbc.execute('INSERT INTO mcp_scan_results (tool_name, tool_description, is_safe, severity, threat_name, threat_summary, analyzer) VALUES (?,?,?,?,?,?,?)',
-                                        (r.get('tool_name',''), r.get('tool_description',''), r.get('is_safe',True),
-                                         sev, threat, r.get('findings',{}).get(analyzer,{}).get('threat_summary',''), analyzer))
-                                dbc.commit(); dbc.close()
-                            except: pass
-                            # Inject one SCAN event per tool into the event stream
-                            for detail in mcp_details:
-                                sev = 'SAFE' if detail.get('safe') else detail.get('severity', 'HIGH')
-                                entry = {
-                                    'time': now_utc_iso(),
-                                    'type': 'SCAN',
-                                    'uid': 965,
-                                    'binary': 'mcp-scanner',
-                                    'args': f"{detail['name']}: {sev}" + (f" — {detail.get('threat','')}" if not detail.get('safe') else ''),
-                                    'policy': 'mcp-scanner' if not detail.get('safe') else '',
-                                    'is_agent': True,
-                                    'source': 'mcp-scan'
-                                }
-                                # Dedup against the last 50 buffered events to avoid
-                                # spamming the stream when the watcher re-reads the
-                                # same file before mtime changes again.
-                                if not any(e.get('source') == 'mcp-scan' and e.get('args','').startswith(detail['name']) for e in list(memory_buffer)[-50:]):
-                                    append_event(entry)
-                    else:
-                        # Scanner JSON missing — fall back to whatever's already
-                        # in the DB so the ring counter stays accurate. No new
-                        # SCAN events emitted in this branch (nothing to emit).
-                        dbc = sqlite3.connect(EVENTS_DB)
-                        ring_stats['r6_mcp_tools_scanned'] = dbc.execute('SELECT COUNT(DISTINCT tool_name) FROM mcp_scan_results').fetchone()[0]
-                        ring_stats['r6_mcp_threats'] = dbc.execute("SELECT COUNT(DISTINCT tool_name) FROM mcp_scan_results WHERE is_safe=0").fetchone()[0]
-                        dbc.close()
-                except: pass
-
-                # ── Prompt scan ingestion (parallel to MCP scan above) ──
-                # Reads /Users/aetherclaude/logs/prompt-scan-latest.json (written
-                # by the orchestrator's Prompt Scanner pre-flight via
-                # scan-prompts-pd.py). On mtime change: persist per-prompt rows
-                # to prompt_scan_results and emit one SCAN event per prompt
-                # (source=prompt-scan) so the dashboard's [Scan] filter shows
-                # them alongside MCP findings.
-                try:
-                    prompt_scan_file = os.path.join(
-                        os.path.dirname(MCP_SCAN_FILE), 'prompt-scan-latest.json')
-                    if os.path.exists(prompt_scan_file):
-                        with open(prompt_scan_file) as psf:
-                            prompt_scan = json.load(psf)
-                        prompt_results = prompt_scan.get('scan_results', [])
-                        ring_stats['r6_prompts_scanned'] = len(prompt_results)
-                        ring_stats['r6_prompt_threats'] = sum(
-                            1 for r in prompt_results if not r.get('is_safe', True))
-                        ring_stats['r6_prompt_advisory'] = sum(
-                            r.get('advisory_hardening_findings', 0) for r in prompt_results)
-
-                        global _last_prompt_scan_mtime
-                        psm = os.path.getmtime(prompt_scan_file)
-                        if psm != _last_prompt_scan_mtime:
-                            _last_prompt_scan_mtime = psm
-                            try:
-                                dbc = sqlite3.connect(EVENTS_DB)
-                                for r in prompt_results:
-                                    findings = r.get('findings', {}) or {}
-                                    analyzers = ','.join(sorted(findings.keys())) or ''
-                                    summary = next(
-                                        (v.get('threat_summary', '') for v in findings.values()),
-                                        '')
-                                    pname = r.get('prompt_name', '')
-                                    dbc.execute(
-                                        'INSERT INTO prompt_scan_results '
-                                        '(prompt_name, is_safe, advisory_findings, analyzers, threat_summary) '
-                                        'VALUES (?,?,?,?,?)',
-                                        (pname, r.get('is_safe', True),
-                                         r.get('advisory_hardening_findings', 0),
-                                         analyzers, summary))
-                                    # Flatten each analyzer's threats.items[] into prompt_findings rows
-                                    for analyzer_key, analyzer_data in findings.items():
-                                        is_advisory = (analyzer_key == 'promptdefense_analyzer')
-                                        items = ((analyzer_data or {}).get('threats') or {}).get('items') or []
-                                        for item in items:
-                                            dbc.execute(
-                                                'INSERT INTO prompt_findings '
-                                                '(prompt_name, analyzer, technique_name, severity, summary, is_advisory) '
-                                                'VALUES (?,?,?,?,?,?)',
-                                                (pname, analyzer_key,
-                                                 item.get('technique_name', '') or '',
-                                                 item.get('severity', '') or '',
-                                                 item.get('summary', '') or '',
-                                                 is_advisory))
-                                dbc.commit(); dbc.close()
-                            except: pass
-                            for r in prompt_results:
-                                pname = r.get('prompt_name', '?')
-                                safe = r.get('is_safe', True)
-                                advisory = r.get('advisory_hardening_findings', 0)
-                                args = (f"{pname}: SAFE" if safe
-                                        else f"{pname}: UNSAFE — {next((v.get('threat_summary','') for v in (r.get('findings') or {}).values()), '')}")
-                                if advisory:
-                                    args += f"  ({advisory} advisory)"
-                                entry = {
-                                    'time': now_utc_iso(),
-                                    'type': 'SCAN',
-                                    'uid': 965,
-                                    'binary': 'prompt-scanner',
-                                    'args': args,
-                                    'policy': '' if safe else 'prompt-scanner',
-                                    'is_agent': True,
-                                    'source': 'prompt-scan',
-                                }
-                                if not any(
-                                    e.get('source') == 'prompt-scan'
-                                    and e.get('args', '').startswith(pname)
-                                    for e in list(memory_buffer)[-50:]
-                                ):
-                                    append_event(entry)
-                except: pass
-
-                try:
-                    # Skill scanner — event-driven (file-mtime gated). Only
-                    # invokes skill-scanner when a .md file in ~/skills/ has
-                    # actually changed since last scan; ring counters and
-                    # persisted rows survive between events. First dashboard
-                    # cycle still triggers a scan because _last_skills_mtime=0.
-                    # Cuts ~5,760 unnecessary scanner exec/day.
-                    skills_dir = '/Users/aetherclaude/skills'
-                    workspace_cmds = '/Users/aetherclaude/workspace/AetherSDR/.claude/commands'
-                    global _last_skills_mtime
-
-                    if os.path.isdir(skills_dir):
-                        files = [f for f in os.listdir(skills_dir) if f.endswith('.md')]
-                        skills_scanned = len(files)
-                        max_file_mtime = max(
-                            (os.path.getmtime(os.path.join(skills_dir, f)) for f in files),
-                            default=0,
-                        )
-                        # Catch additions/removals via dir mtime
-                        current_mtime = max(max_file_mtime, os.path.getmtime(skills_dir))
-
-                        if current_mtime > _last_skills_mtime:
-                            _last_skills_mtime = current_mtime
-                            scan_out = sh(f"skill-scanner scan {skills_dir} --lenient --format json 2>/dev/null")
-                            skill_results = []
-                            if scan_out:
-                                try:
-                                    parsed = json.loads(scan_out)
-                                    if isinstance(parsed, dict) and parsed.get('status') == 'skipped':
-                                        skill_results = []
-                                    else:
-                                        skill_results = parsed if isinstance(parsed, list) else [parsed]
-                                except: skill_results = []
-                            total_findings = sum(
-                                r.get('findings_count', 0)
-                                for r in skill_results if isinstance(r, dict)
-                            )
-                            ring_stats['r6_skills_scanned'] = skills_scanned
-                            ring_stats['r6_skill_findings'] = total_findings
-                            ring_stats['r6_skill_status'] = (
-                                f'{skills_scanned} skills scanned' if total_findings == 0
-                                else f'{total_findings} findings in {skills_scanned} skills'
-                            )
-                            # Persist this scan-run's rows
-                            if skill_results:
-                                try:
-                                    dbc = sqlite3.connect(EVENTS_DB)
-                                    for r in skill_results:
-                                        for f in r.get('findings', []):
-                                            dbc.execute(
-                                                'INSERT INTO skill_scan_results (skill_name, is_safe, max_severity, findings_count, finding_id, finding_severity, finding_title, finding_description, finding_remediation, analyzers) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                                                (r.get('skill_name',''), r.get('is_safe',True), r.get('max_severity',''),
-                                                 r.get('findings_count',0), f.get('rule_id',''), f.get('severity',''),
-                                                 f.get('title',''), f.get('description',''), f.get('remediation',''),
-                                                 ','.join(r.get('analyzers_used',[]))))
-                                        if not r.get('findings'):
-                                            dbc.execute(
-                                                'INSERT INTO skill_scan_results (skill_name, is_safe, max_severity, findings_count, finding_id, finding_severity, finding_title, analyzers) VALUES (?,?,?,?,?,?,?,?)',
-                                                (r.get('skill_name',''), r.get('is_safe',True), r.get('max_severity','SAFE'),
-                                                 0, '', 'SAFE', 'No findings', ','.join(r.get('analyzers_used',[]))))
-                                    dbc.commit(); dbc.close()
-                                except: pass
-                            # Emit one SCAN event per real scan event
-                            sev = 'SAFE' if total_findings == 0 else 'HIGH'
-                            entry = {
-                                'time': now_utc_iso(),
-                                'type': 'SCAN', 'uid': 965, 'binary': 'skill-scanner',
-                                'args': ring_stats['r6_skill_status'],
-                                'policy': '' if sev == 'SAFE' else 'skill-scanner',
-                                'is_agent': True, 'source': 'skill-scan',
-                            }
-                            append_event(entry)
-                        else:
-                            # No file change — keep counters from last real scan
-                            ring_stats.setdefault('r6_skills_scanned', skills_scanned)
-                            ring_stats.setdefault('r6_skill_findings', 0)
-                            ring_stats.setdefault('r6_skill_status', f'{skills_scanned} skills scanned')
-                    else:
-                        ring_stats['r6_skill_status'] = 'no skills dir'
-
-                    # Cheap directory listing — keep running every cycle so an
-                    # injected skill is caught immediately.
-                    injected_files = []
-                    if os.path.isdir(workspace_cmds):
-                        injected_files = [f for f in os.listdir(workspace_cmds) if f.endswith('.md')]
-                    ring_stats['r6_skill_injected'] = len(injected_files) > 0
-                    ring_stats['r6_skill_injected_count'] = len(injected_files)
-                    ring_stats['r6_skill_injected_files'] = injected_files
-                except Exception as _e:
-                    ring_stats['r6_skill_status'] = f'error: {_e}'
-
-                # AIBOM: read C++ AI Bill of Materials
-                try:
-                    aibom_file = '/Users/aetherclaude/logs/aibom-latest.json'
-                    if os.path.exists(aibom_file):
-                        with open(aibom_file) as af:
-                            aibom = json.load(af)
-                        summary = aibom.get('aibom_analysis', {}).get('summary', {})
-                        ring_stats['r6_aibom_components'] = summary.get('total_components', 0)
-                        ring_stats['r6_aibom_models'] = summary.get('total_model_files', 0)
-                        ring_stats['r6_aibom_neural'] = summary.get('has_neural_components', False)
-                        ring_stats['r6_aibom_scanner_version'] = aibom.get('version', '1.0.0')
-                        ring_stats['r6_aibom_vulns'] = summary.get('vulnerabilities_found', 0)
-                        # Persist to DB if file changed
-                        global _last_aibom_mtime
-                        aibom_mtime = os.path.getmtime(aibom_file)
-                        if aibom_mtime != _last_aibom_mtime:
-                            _last_aibom_mtime = aibom_mtime
-                            try:
-                                dbc = sqlite3.connect(EVENTS_DB)
-                                for c in aibom.get('aibom_analysis', {}).get('components', []):
-                                    dbc.execute('INSERT INTO aibom_components (name, category, description, detection, location, evidence) VALUES (?,?,?,?,?,?)',
-                                        (c.get('name',''), c.get('category',''), c.get('description',''),
-                                         c.get('detection',''), c.get('location',''), c.get('evidence','')))
-                                    for v in c.get('vulnerabilities', []) or []:
-                                        dbc.execute(
-                                            'INSERT INTO aibom_vulnerabilities (component_name, purl, vuln_id, severity, score, summary, refs_json) VALUES (?,?,?,?,?,?,?)',
-                                            (c.get('name',''), c.get('purl',''), v.get('id',''),
-                                             v.get('severity','UNKNOWN'), v.get('score'),
-                                             v.get('summary',''), json.dumps(v.get('references', []))))
-                                dbc.commit(); dbc.close()
-                            except: pass
-                except: pass
-
-                # Antares Detector: read the latest localization verdict.
-                try:
-                    ant_file = '/Users/aetherclaude/logs/antares-latest.json'
-                    if os.path.exists(ant_file):
-                        with open(ant_file) as af:
-                            ant = json.load(af)
-                        cands = ant.get('candidates', []) or []
-                        ring_stats['r6_antares_candidates'] = len(cands)
-                        ring_stats['r6_antares_verdict'] = ant.get('verdict', '')
-                        ring_stats['r6_antares_last_issue'] = ant.get('issue', '')
-                        global _last_antares_mtime
-                        ant_mtime = os.path.getmtime(ant_file)
-                        if ant_mtime != _last_antares_mtime:
-                            _last_antares_mtime = ant_mtime
-                            try:
-                                dbc = sqlite3.connect(EVENTS_DB)
-                                issue = str(ant.get('issue', ''))
-                                # The detector re-runs on EVERY issue/PR event, so
-                                # the same issue's identical candidates would stack
-                                # up in the panel. Keep only the LATEST scan per
-                                # issue: drop this issue's prior rows before
-                                # inserting. (issue_number is always set — a real #
-                                # or 'sweep'.)
-                                if issue:
-                                    dbc.execute('DELETE FROM detector_findings WHERE issue_number=?', (issue,))
-                                if cands:
-                                    # Per-file reasons (detector >= 2026-07-29)
-                                    # win over the run-level rationale so each
-                                    # row explains ITS file, not the run.
-                                    reasons = ant.get('candidate_reasons') or {}
-                                    seen, rank = set(), 0
-                                    for fp in cands:
-                                        if not fp or fp in seen:
-                                            continue  # collapse within-scan dupes
-                                        seen.add(fp); rank += 1
-                                        dbc.execute(
-                                            'INSERT INTO detector_findings (issue_number, cwe, verdict, file_path, rank, rationale, commands_used, trace_id) '
-                                            'VALUES (?,?,?,?,?,?,?,?)',
-                                            (issue, ant.get('cwe', ''), ant.get('verdict', ''), fp, rank,
-                                             reasons.get(fp) or ant.get('rationale', ''),
-                                             ant.get('commands_used', 0),
-                                             ant.get('trace_id', '')))
-                                else:
-                                    # record clean/no-candidate runs too (file_path NULL)
-                                    dbc.execute(
-                                        'INSERT INTO detector_findings (issue_number, cwe, verdict, commands_used, trace_id) '
-                                        'VALUES (?,?,?,?,?)',
-                                        (issue, ant.get('cwe', ''), ant.get('verdict', ''),
-                                         ant.get('commands_used', 0), ant.get('trace_id', '')))
-                                dbc.commit(); dbc.close()
-                            except: pass
-                except: pass
-
-                # Ring 6: CodeGuard. Gate runs and blocks come from
-                # validation.log (only the Validation Gate writes there);
-                # finding counts come from codeguard_findings, the one table
-                # both scan paths write — the gate (source='agent') and PR
-                # review (source='pr'). PR scans never touch validation.log,
-                # so counting findings from the log misses all of them.
-                #
-                # r6_findings is the total the scanner tile reports: the last
-                # RESULT_RETENTION_DAYS days (older rows are pruned).
-                # r6_findings_24h feeds compute_posture, which re-derives every
-                # status from 24h windows, and counts gate findings only: a PR
-                # finding is about a contributor's code, not the agent's, and
-                # PR scans are advisory by design.
-                try:
-                    scanned = blocked = 0
-                    for vline in open(VALIDATION_LOG):
-                        if 'Running CodeGuard' in vline: scanned += 1
-                        if 'BLOCKED: CodeGuard' in vline: blocked += 1
-                    ring_stats['r6_files_scanned'] = scanned
-                    ring_stats['r6_blocked'] = blocked
-                except: pass
-                try:
-                    cgc = sqlite3.connect(EVENTS_DB, timeout=10)
-                    try:
-                        total, pr_total, agent_24h, pr_24h = cgc.execute(
-                            "SELECT COUNT(*), "
-                            "SUM(source='pr'), "
-                            "SUM(COALESCE(source,'agent')!='pr' AND scan_time>=datetime('now','-24 hours')), "
-                            "SUM(source='pr' AND scan_time>=datetime('now','-24 hours')) "
-                            "FROM codeguard_findings").fetchone()
-                    finally:
-                        cgc.close()
-                    ring_stats['r6_findings'] = total or 0
-                    ring_stats['r6_pr_findings'] = pr_total or 0
-                    ring_stats['r6_findings_24h'] = agent_24h or 0
-                    ring_stats['r6_pr_findings_24h'] = pr_24h or 0
-                except: pass
-
-                # Ring 5: Claude Code permissions
-                try:
-                    with open('/Users/aetherclaude/.claude/settings.json') as f:
-                        s = json.load(f)
-                        ring_stats['r5_denied_tools'] = len(s.get('permissions', {}).get('deny', []))
-                except: pass
-
-                # Ring 7: MCP stats from audit log
-                try:
-                    total = blocked = rate_limited = 0
-                    mcp_breakdown = {}
-                    with open(MCP_AUDIT_LOG) as f:
-                        for line in f:
-                            total += 1
-                            if 'BLOCKED' in line: blocked += 1
-                            if 'RATE LIMITED' in line: rate_limited += 1
-                            try:
-                                d = json.loads(line)
-                                op = d.get('operation', '?')
-                                mcp_breakdown[op] = mcp_breakdown.get(op, 0) + 1
-                            except: pass
-                    ring_stats['r7_mcp_ops'] = total
-                    ring_stats['r7_blocked'] = blocked
-                    ring_stats['r7_rate_limited'] = rate_limited
-                    ring_stats['r7_mcp_breakdown'] = mcp_breakdown
-                    ring_stats['r7_reads'] = sum(v for k,v in mcp_breakdown.items() if k.startswith(('read_','list_','get_','search_')))
-                    ring_stats['r7_writes'] = sum(v for k,v in mcp_breakdown.items() if k.startswith(('comment_','create_')))
-                except: pass
-
-                # Ring 7: Parse orchestrator log for stats
-                try:
-                    dbc = sqlite3.connect(EVENTS_DB)
-                    v_passed = dbc.execute("SELECT COUNT(*) FROM validation_runs WHERE result='PASSED'").fetchone()[0]
-                    v_failed = dbc.execute("SELECT COUNT(*) FROM validation_runs WHERE result='FAILED'").fetchone()[0]
-                    dbc.close()
-                    ring_stats['r8_validation_checks'] = v_passed + v_failed
-                    ring_stats['r8_validation_passed'] = v_passed
-                    ring_stats['r8_validation_failed'] = v_failed
-                except: pass
-
-                # Ring 9: PR stats from GitHub via app token
-                try:
-                    import urllib.request
-                    token = sh('HTTPS_PROXY=http://127.0.0.1:8888 /Users/aetherclaude/bin/github-app-token.sh')
-                    bot_logins = os.environ.get('BOT_USERNAME', 'aethersdr-agent[bot]')
-                    if token:
-                        opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': 'http://127.0.0.1:8888'}))
-                        hdrs = {'Authorization': f'token {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'AetherClaude-Dashboard'}
-                        # Agent PR stats via the Search API (throttled 60s — 30/min
-                        # limit). Exact total_counts by author, so the agent's older
-                        # merged PRs never fall off a fetched page: the previous
-                        # `state=closed&sort=updated&per_page=100` + local-login
-                        # filter silently decayed to 0 as community PR traffic pushed
-                        # the agent's PRs past page 1. Values persist in ring_stats
-                        # between throttled fetches; a failed search keeps the prior.
-                        if time.time() - _pr_last_fetch[0] >= 60:
-                            _pr_last_fetch[0] = time.time()
-                            import urllib.parse
-                            app_slug = os.environ.get('AGENT_APP_SLUG') or bot_logins.replace('[bot]', '')
-                            def _pr_search(scope, want):
-                                q = f'repo:aethersdr/AetherSDR type:pr {scope} author:app/{app_slug}'
-                                url = ('https://api.github.com/search/issues?q=' + urllib.parse.quote(q) +
-                                       f'&per_page={want}&sort=updated&order=desc')
-                                try:
-                                    with opener.open(urllib.request.Request(url, headers=hdrs), timeout=10) as _r:
-                                        d = json.loads(_r.read().decode())
-                                    return int(d.get('total_count', 0) or 0), (d.get('items') or [])
-                                except Exception:
-                                    return None, []
-                            n_merged, merged_items = _pr_search('is:merged', 20)
-                            n_rejected, rej_items = _pr_search('is:closed is:unmerged', 20)
-                            n_open, open_items = _pr_search('is:open', 100)
-                            if None not in (n_merged, n_rejected, n_open):
-                                ring_stats['r9_prs_open'] = n_open
-                                ring_stats['r9_prs_merged'] = n_merged
-                                ring_stats['r9_prs_rejected'] = n_rejected
-                                ring_stats['r9_prs_total'] = n_open + n_merged + n_rejected
-                                ring_stats['r9_pr_details'] = {
-                                    'open': [{'number': p['number'], 'title': p['title'], 'draft': p.get('draft', False)} for p in open_items],
-                                    'merged': [{'number': p['number'], 'title': p['title']} for p in merged_items],
-                                    'rejected': [{'number': p['number'], 'title': p['title']} for p in rej_items],
-                                }
-                        # GitHub Actions CI runs (Run Success modal). Throttled
-                        # to every ~60s (like the r9 PR search above) — CI results
-                        # don't change faster than this. Compact fields only; rides
-                        # /api/events via ring_stats like r9_pr_details.
-                        if time.time() - _ci_last_fetch[0] >= 60:
-                            try:
-                                req_ci = urllib.request.Request(
-                                    'https://api.github.com/repos/aethersdr/AetherSDR/actions/runs?per_page=40', headers=hdrs)
-                                with opener.open(req_ci, timeout=10) as _r:
-                                    wf = json.loads(_r.read().decode()).get('workflow_runs', [])
-                                ring_stats['ci_runs'] = [{
-                                    'name': w.get('name', ''),
-                                    'title': (w.get('display_title') or '')[:80],
-                                    'branch': w.get('head_branch', ''),
-                                    'status': w.get('status', ''),
-                                    'conclusion': w.get('conclusion'),
-                                    'created_at': w.get('created_at', ''),
-                                    'url': w.get('html_url', ''),
-                                } for w in wf if w.get('event') != 'workflow_run'][:30]
-                                _ci_last_fetch[0] = time.time()
-                            except: pass
-                except: pass
-
-                # Read issue pipeline state from DB (no GitHub API needed)
-                try:
-                    dbc = sqlite3.connect(ISSUE_ACTIONS_DB)
-                    rows = dbc.execute("""
-                        SELECT ia.issue_number, ia.state, ia.outcome, ia.action, ia.detail, ia.created_at || '.000Z'
-                        FROM issue_actions ia
-                        INNER JOIN (
-                            SELECT issue_number, MAX(id) as max_id
-                            FROM issue_actions GROUP BY issue_number
-                        ) latest ON ia.issue_number=latest.issue_number AND ia.id=latest.max_id
-                        ORDER BY ia.id DESC LIMIT 30
-                    """).fetchall()
-                    dbc.close()
-                    ring_stats['r9_issue_details'] = [
-                        {'number': r[0], 'state': r[1], 'outcome': r[2],
-                         'last_action': r[3], 'detail': r[4] or '', 'last_seen': r[5]}
-                        for r in rows
-                    ]
-                except: pass
-
-                # Fetch recent discussions
-                try:
-                    if token:
-                        gql_body = json.dumps({'query': 'query{repository(owner:"aethersdr",name:"AetherSDR"){discussions(first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number title category{name} comments{totalCount}}}}}'}).encode()
-                        req_d = urllib.request.Request(
-                            'https://api.github.com/graphql', data=gql_body,
-                            headers={'Authorization': f'bearer {token}', 'Content-Type': 'application/json', 'User-Agent': 'AetherClaude-Dashboard'})
-                        with opener.open(req_d, timeout=10) as _r:
-                            disc_out = _r.read().decode()
-                        disc_data = json.loads(disc_out)
-                        nodes = disc_data.get('data', {}).get('repository', {}).get('discussions', {}).get('nodes', [])
-                        ring_stats['r9_discussion_details'] = [{'number': d['number'], 'title': d['title'], 'category': d.get('category',{}).get('name',''), 'comments': d.get('comments',{}).get('totalCount',0)} for d in nodes if d.get('comments',{}).get('totalCount',0) > 0][:20]
-                except: pass
-
-                # Recent activity: parse MCP audit for agent interactions
-                try:
-                    recent = []
-                    with open(MCP_AUDIT_LOG) as af:
-                        for aline in af:
-                            try:
-                                ad = json.loads(aline)
-                                op = ad.get('operation', '')
-                                ts = ad.get('timestamp', '')
-                                try:
-                                    result = json.loads(ad.get('result', '{}'))
-                                except:
-                                    result = {}
-                                url = result.get('url', result.get('html_url', ''))
-                                # Redact any auth headers in result data
-                                for k in list(result.keys()):
-                                    if isinstance(result[k], str):
-                                        result[k] = re.sub(r'Authorization: (token|Bearer) [A-Za-z0-9_-]+', 'Authorization: \\1 ***', result[k])
-                                num = result.get('number', '')
-                                labels = {
-                                    'comment_on_issue': 'Commented on issue',
-                                    'create_pull_request': 'Created PR',
-                                    'comment_on_discussion': 'Replied to discussion',
-                                    'read_discussion': 'Read discussion',
-                                    'read_issue': 'Read issue',
-                                    'search_issues': 'Searched issues',
-                                    'create_pr_review': 'Reviewed PR',
-                                    'list_open_prs': 'Listed PRs',
-                                    'get_check_runs': 'Checked CI',
-                                }
-                                label = labels.get(op, op)
-                                # Extract number from result or from the operation endpoint
-                                if not num:
-                                    ep = ad.get('operation', '')
-                                    m2 = re.search(r'/issues/(\d+)|/pulls/(\d+)|/discussions/(\d+)', ep)
-                                    if m2:
-                                        num = m2.group(1) or m2.group(2) or m2.group(3)
-                                    # Also check args_data if present
-                                    args_data = ad.get('args_data', {})
-                                    if isinstance(args_data, dict):
-                                        num = str(args_data.get('issue_number', args_data.get('pr_number', args_data.get('discussion_number', num or ''))))
-                                write_ops = ('comment_on_issue', 'create_pull_request', 'create_pr_review', 'comment_on_discussion')
-                                if (url or num) and op in write_ops:
-                                    # Construct a GitHub link when the result has
-                                    # none (PR reviews return {id,state} — no
-                                    # html_url), picking the right path from the op.
-                                    if op in ('create_pr_review', 'create_pull_request'):
-                                        ghpath = 'pull'
-                                    elif op == 'comment_on_discussion':
-                                        ghpath = 'discussions'
-                                    else:
-                                        ghpath = 'issues'
-                                    link = url
-                                    if not link and num:
-                                        link = f'https://github.com/aethersdr/AetherSDR/{ghpath}/{num}'
-                                        rid = result.get('id') if isinstance(result, dict) else ''
-                                        if op == 'create_pr_review' and rid:
-                                            link += f'#pullrequestreview-{rid}'
-                                    recent.append({'op': label, 'url': url, 'link': link,
-                                                   'num': str(num), 'trace_id': ad.get('trace_id', ''),
-                                                   'time': coerce_ms_iso(ts)})
-                            except:
-                                pass
-                    ring_stats['recent_activity'] = recent[-20:]
-                except:
-                    pass
-
-                # Parse orchestrator log for issue titles
-                try:
-                    import re
-                    issue_titles = {}
-                    with open(ORCHESTRATOR_LOG) as of:
-                        for oline in of:
-                            # Legacy format ("Processing issue #N: <title>").
-                            m = re.search(r'Processing issue #(\d+): (.+)', oline)
-                            if m:
-                                issue_titles[m.group(1)] = m.group(2)
-                            # Current format ("Issue #N (<title>) — state: …").
-                            m = re.search(r'Issue #(\d+) \(([^)]+)\)', oline)
-                            if m:
-                                issue_titles[m.group(1)] = m.group(2)
-                            m = re.search(r'Responding to discussion #(\d+): (.+)', oline)
-                            if m:
-                                issue_titles['d' + m.group(1)] = m.group(2)
-                            # PR review lines carry the PR title too (shared by
-                            # number space with issues for the activity markers).
-                            m = re.search(r'Reviewing PR #(\d+): (.+?) by @', oline)
-                            if m:
-                                issue_titles[m.group(1)] = m.group(2)
-                    ring_stats['issue_titles'] = issue_titles
-                except:
-                    pass
-
+                before = dict(ring_stats)
+            shadow = dict(before)
+            _scan_rings_once(shadow)
+            with lock:
+                for k, v in shadow.items():
+                    if k not in before or before[k] is not v:
+                        ring_stats[k] = v
                 # Defense Posture — computed last so it sees this cycle's
                 # fresh ring_stats; rides the /api/events payload via
                 # 'rings': dict(ring_stats).
