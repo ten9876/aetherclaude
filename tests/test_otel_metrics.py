@@ -200,6 +200,14 @@ def main():
     check('eval rows: direction per evaluator',
           rows['tool_error_rate']['better'] == 'low' and rows['toxicity']['group'] == 'guardrail' and ia['better'] == 'high')
 
+    te = {'metric_info': {'20fc': {'metric_key_alias': 'tool_error_rate', 'status_type': 'roll_up', 'value': None}},
+          'metrics': {'20fc_multijudge_average': 1.0}, 'created_at': '2026-12-15T03:17:37.000000Z'}
+    old_run, new_run = dict(te, name='turn-1'), dict(te, name='review#7878')
+    td._prepare_live_records([old_run, new_run], [])
+    check('tool errors from pre-fix traces (empty tool spans) are left out',
+          'tool_error_rate' not in old_run['_evals'] and new_run['_evals'].get('tool_error_rate') == 1.0
+          and new_run['_t'] is not None, str((old_run['_evals'], new_run['_evals'])))
+
     rt = td._route_template
     check('route template: ids and query strings stripped',
           rt('/api/agent-walk/1f2e3d4c?trace=abc') == '/api/agent-walk/{id}'

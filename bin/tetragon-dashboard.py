@@ -1101,6 +1101,25 @@ def _record_eval_values(rec):
     return out
 
 
+def _prepare_live_records(traces, sessions):
+    """Attach each record's evaluator values ('_evals') and time ('_t')."""
+    from datetime import datetime
+    for r in traces + sessions:
+        r['_evals'] = _record_eval_values(r)
+        try:
+            r['_t'] = datetime.fromisoformat(str(r.get('created_at', '')).replace('Z', '+00:00'))
+        except ValueError:
+            r['_t'] = None
+    for r in traces:
+        # Runs forwarded before the forwarder grouped each run under a
+        # '<flow>#<ref>' agent span (named 'turn-N') reached Agent Observability
+        # with empty tool inputs and outputs, and the judge scored every empty
+        # call as an error. Their tool-error scores say nothing about the
+        # agent, so they are left out.
+        if '#' not in str(r.get('name') or ''):
+            r['_evals'].pop('tool_error_rate', None)
+
+
 def _live_eval_rows(traces, sessions, since_24h):
     """One row per evaluator: 24h and 14d percentages and how many records each covers."""
     def pct(xs):
@@ -1167,12 +1186,7 @@ def _galileo_live_scores(max_age=300):
             iso = since_14d.strftime('%Y-%m-%dT%H:%M:%SZ')
             traces = _ao_search(pid, lsid, 'traces', iso)
             sessions = _ao_search(pid, lsid, 'sessions', iso)
-            for r in traces + sessions:
-                r['_evals'] = _record_eval_values(r)
-                try:
-                    r['_t'] = datetime.fromisoformat(str(r.get('created_at', '')).replace('Z', '+00:00'))
-                except ValueError:
-                    r['_t'] = None
+            _prepare_live_records(traces, sessions)
             for row in _live_eval_rows(traces, sessions, since_24h):
                 out[row['group']].append(row)
             out['requests'] = sum(1 for r in traces if r['_t'] is not None and r['_t'] >= since_24h)
