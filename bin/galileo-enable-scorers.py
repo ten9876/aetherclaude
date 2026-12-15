@@ -14,6 +14,12 @@ Two groups:
               LLM integration in Agent Observability (a provider API key), so
               they are enabled only with SPLUNK_AO_LLM_EVALUATORS=1.
 
+The judges' model and number of judges belong to the scorer version, not to
+the stream: this script enables evaluators by name, which takes each scorer's
+latest version (POST /scorers/{id}/version/preset creates one). The judges run
+as the identity that owns the stream, so the LLM integration must be shared
+with that identity and selected for it.
+
 Env: SPLUNK_AO_O11Y_TOKEN, SPLUNK_AO_REALM, SPLUNK_AO_PROJECT,
 SPLUNK_AO_AGENT_STREAM. On the sandboxed box this runs with HTTPS_PROXY set
 (tinyproxy egress), as the dashboard and eval plists provide. Best-effort:
