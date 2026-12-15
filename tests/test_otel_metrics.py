@@ -244,22 +244,6 @@ def main():
     td._ao_fit_content(small)
     check('short tool text is left whole', small['spans'][0]['output'] == 'x' * 900)
 
-    # Eval quality tile: daily flows and the two live groups, equal weight.
-    live = {'quality': [{'better': 'high', 'pct': 0, 'base_pct': 0}, {'better': 'high', 'pct': 86, 'base_pct': 86},
-                        {'better': 'high', 'pct': 0}, {'better': 'high', 'pct': 0}, {'better': 'low', 'pct': 85}],
-            'guardrail': [{'better': 'low', 'pct': 0}, {'better': 'low', 'pct': 10}, {'better': 'low', 'pct': 0},
-                          {'better': 'low', 'pct': 0}, {'better': 'low', 'pct': 0}]}
-    groups = td._live_group_scores(live)
-    check('live group scores: quality 20.2, guardrails 98', round(groups['quality'], 1) == 20.2 and groups['guardrail'] == 98.0, str(groups))
-    check('tile: 3 flows + 2 live groups, equal parts (today: 74%)', td._eval_tile_score([1.0, 1.0, 0.5], groups) == 74)
-    check('tile: no live data gives the daily mean (83%)', td._eval_tile_score([1.0, 1.0, 0.5], {}) == 83)
-    check('tile: a group without data is left out',
-          td._eval_tile_score([1.0], td._live_group_scores({'quality': [{'better': 'high', 'pct': None, 'base_pct': None}],
-                                                            'guardrail': [{'better': 'low', 'pct': 20}]})) == 90)
-    check('tile: baseline used when the rolling window is empty',
-          td._live_group_scores({'quality': [{'better': 'high', 'pct': None, 'base_pct': 60}]})['quality'] == 60)
-    check('tile: nothing at all gives no score', td._eval_tile_score([], {}) is None)
-
     # galileo_forward: no start times reach the SDK, the real ones ride in metadata.
     import types
     rec = []

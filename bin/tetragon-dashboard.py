@@ -1037,8 +1037,11 @@ def _galileo_console_url():
     if _galileo_url_cache is not None:
         return _galileo_url_cache or None
     try:
-        pid, lsid = _ao_ids()
-        _galileo_url_cache = (AO_STREAM_URL.format(console=GALILEO_CONSOLE, project_id=pid, stream_id=lsid)
+        from splunk_ao.projects import get_project
+        from splunk_ao.agent_streams import get_agent_stream as get_log_stream
+        p = get_project(name=GALILEO_PROJECT)
+        ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
+        _galileo_url_cache = (AO_STREAM_URL.format(console=GALILEO_CONSOLE, project_id=p.id, stream_id=ls.id)
                               if AO_STREAM_URL else f'{GALILEO_CONSOLE}/')
     except Exception as e:
         print(f'galileo url resolve failed ({e})', file=sys.stderr)
@@ -1221,62 +1224,6 @@ def _ao_forward_child():
     url = galileo_forward(entry, progress=lambda stage: print(f'stage {stage}', flush=True))
     print(json.dumps({'url': url}), flush=True)
 
-_ao_ids_cache = {}
-def _ao_ids():
-    """(project id, agent-stream id) for GALILEO_PROJECT / GALILEO_LOG_STREAM, over
-    REST with timeouts (the SDK's lookups can hang), cached once found."""
-    if _ao_ids_cache.get('ids'):
-        return _ao_ids_cache['ids']
-    base = f'https://app.{AO_REALM}.observability.splunkcloud.com/ao/api'
-    headers = {'X-SF-Token': os.environ.get('SPLUNK_AO_O11Y_TOKEN', ''), 'Content-Type': 'application/json'}
-    req = _urlreq.Request(f'{base}/v2/projects/paginated', data=b'{}', method='POST', headers=headers)
-    with _urlreq.urlopen(req, timeout=30) as r:
-        projects = json.loads(r.read()).get('projects') or []
-    pid = next(str(p['id']) for p in projects if p.get('name') == GALILEO_PROJECT)
-    with _urlreq.urlopen(_urlreq.Request(f'{base}/v2/projects/{pid}/log_streams', headers=headers), timeout=30) as r:
-        d = json.loads(r.read())
-    streams = d if isinstance(d, list) else (d.get('log_streams') or d.get('items') or [])
-    lsid = next(str(x['id']) for x in streams if x.get('name') == GALILEO_LOG_STREAM)
-    _ao_ids_cache['ids'] = (pid, lsid)
-    return pid, lsid
-
-
-def _live_group_scores(data):
-    """{'quality': 0..100 or None, 'guardrail': ...}: each group's mean over its
-    evaluators, counting lower-is-better ones as 100 minus their value; the
-    rolling window where it has data, else the baseline (as the card shows)."""
-    out = {}
-    for group in ('quality', 'guardrail'):
-        vals = []
-        for m in (data or {}).get(group) or []:
-            v = m.get('pct') if m.get('pct') is not None else m.get('base_pct')
-            if v is not None:
-                vals.append(100 - v if m.get('better') == 'low' else v)
-        out[group] = sum(vals) / len(vals) if vals else None
-    return out
-
-
-def _eval_tile_score(flow_means, live_groups):
-    """The Eval quality tile: equal-weight mean of the daily flows' scorer means
-    (0..1) and the live groups' scores (0..100); a group without data is left out."""
-    parts = [100.0 * f for f in flow_means] + [v for v in live_groups.values() if v is not None]
-    return round(sum(parts) / len(parts)) if parts else None
-
-
-# The live scores the tile reads; refreshed in the background, never from a request.
-LIVE_SCORES_REFRESH_SECS = 300
-LIVE_SCORES_MAX_AGE_FOR_TILE = 3600
-
-
-def live_scores_refresher():
-    while True:
-        try:
-            _galileo_live_scores(max_age=LIVE_SCORES_REFRESH_SECS - 10)
-        except Exception as _e:
-            _log_exc('live_scores_refresher', _e, every=3600)
-        time.sleep(LIVE_SCORES_REFRESH_SECS)
-
-
 _live_scores_cache = {'t': 0.0, 'data': None}
 def _galileo_live_scores(max_age=300):
     """The ten live evaluators on agent-runs as a rolling-24h headline with a 14d
@@ -1296,7 +1243,11 @@ def _galileo_live_scores(max_age=300):
     if _ao_enabled():
         try:
             from datetime import datetime, timedelta, timezone
-            pid, lsid = _ao_ids()
+            from splunk_ao.projects import get_project
+            from splunk_ao.agent_streams import get_agent_stream as get_log_stream
+            p = get_project(name=GALILEO_PROJECT)
+            ls = get_log_stream(name=GALILEO_LOG_STREAM, project_id=str(p.id))
+            pid, lsid = str(p.id), str(ls.id)
             end = datetime.now(timezone.utc)
             since_14d, since_24h = end - timedelta(days=14), end - timedelta(hours=24)
             iso = since_14d.strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -7449,7 +7400,7 @@ function renderExec(d){
      spark:svgSparkline((ev.success_7d||[]).filter(x=>x.pass_rate!=null).map(x=>x.pass_rate),110,30,8.1),
      click:'showRunSuccess()'},
     {lbl:'Eval quality',val:(ev.score_mean!=null)?ev.score_mean+'%':'—',
-     sub:(ev.score_mean!=null)?`${ev.score_flows} daily flow${ev.score_flows===1?'':'s'}${Object.keys(ev.score_live||{}).length?` + ${Object.keys(ev.score_live).length} live group${Object.keys(ev.score_live).length===1?'':'s'}`:''} · trend: daily eval`:'no scored evals yet',
+     sub:(ev.score_mean!=null)?`scored across ${ev.score_flows} flow${ev.score_flows===1?'':'s'} · daily eval`:'no scored evals yet',
      spark:svgSparkline((ev.quality_48h||[]).map(x=>x.score),110,30,6.9),click:'showEvalQuality()'},
     {lbl:'Cycle API cost avoided',val:cost==null?'—':'$'+Number(cost).toFixed(0),
      sub:roi==null?'Claude MAX subscription':`breakeven ${roi}% · MAX $${sub}/cycle`,
@@ -8182,7 +8133,7 @@ let h='<p style="color:#8598b4;margin-bottom:12px">How good are the agent&#8217;
 const sm=ev.score_mean;
 const sev=sm==null?'SAFE':(sm>=80?'SAFE':(sm>=50?'MEDIUM':'HIGH'));
 const glyph=sm==null?'—':(sm>=80?'&#9679;':(sm>=50?'&#9650;':'&#10008;'));
-h+=`<div class="modal-finding ${sev}"><span class="sev ${sev}">${glyph} ${sm==null?'UNSCORED':sm+'%'}</span> overall decision quality — equal-weight mean of ${ev.score_flows||0} daily flow${ev.score_flows===1?'':'s'}${ev.score_daily!=null?` (${ev.score_daily}%)`:''}${Object.keys(ev.score_live||{}).length?` and the live ${Object.entries(ev.score_live).map(([k,v])=>`${k==='quality'?'Quality':'Guardrails'} (${v}%)`).join(' and ')}`:''}</div>`;
+h+=`<div class="modal-finding ${sev}"><span class="sev ${sev}">${glyph} ${sm==null?'UNSCORED':sm+'%'}</span> overall decision quality — mean of the newest experiment per flow${ev.score_flows?` (${ev.score_flows} flow${ev.score_flows===1?'':'s'})`:''}</div>`;
 h+=`<div class="modal-finding SAFE"><span class="sev SAFE">${ev.pass_rate_24h!=null?ev.pass_rate_24h+'%':'—'}</span> run success &middot; 24h (${ev.runs_24h||0} runs) — separate metric: did the agent process complete, not whether its output was good</div>`;
 h+=`<div id="evq-live" style="margin-top:14px"></div>`;
 h+=`<div id="evq-signals" style="margin-top:14px"></div>`;
@@ -12822,20 +12773,11 @@ a{{color:#0a6aba}}
                             vals = [v for v in sc.values() if isinstance(v, (int, float))]
                             if vals:
                                 fmeans.append(sum(vals) / len(vals))
-                        score_flows = len(fmeans)
+                        if fmeans:
+                            score_mean = round(100.0 * sum(fmeans) / len(fmeans))
+                            score_flows = len(fmeans)
                     except Exception:
-                        fmeans = []
-                    # The ten live evaluators join as two parts (Quality,
-                    # Guardrails), each the mean of its evaluators: the
-                    # score is the mean of the daily flows and the live
-                    # groups, equal weight. Only the cached live scores are
-                    # read here; a group with no data is left out.
-                    live_groups = {}
-                    _lc = _live_scores_cache
-                    if _lc.get('data') and time.time() - _lc.get('t', 0) <= LIVE_SCORES_MAX_AGE_FOR_TILE:
-                        live_groups = {k: v for k, v in _live_group_scores(_lc['data']).items() if v is not None}
-                    score_mean = _eval_tile_score(fmeans, live_groups)
-                    score_daily = round(100.0 * sum(fmeans) / len(fmeans)) if fmeans else None
+                        pass
                     # 48h quality series for the tile sparkline: one point per
                     # experiment BATCH (the daily 05:00 job posts all flows
                     # within seconds; a >10-min gap starts a new batch). Batch
@@ -12884,8 +12826,6 @@ a{{color:#0a6aba}}
                                        'pass_rate_prev_24h': prev,
                                        'success_7d': success_7d,
                                        'score_mean': score_mean, 'score_flows': score_flows,
-                                       'score_daily': score_daily,
-                                       'score_live': {k: round(v) for k, v in live_groups.items()},
                                        'quality_48h': quality_48h}
                     conn.close()
                 except Exception as ex:
@@ -14332,8 +14272,6 @@ def main():
     threading.Thread(target=tail_orchestrator_skills,args=(ORCHESTRATOR_LOG,),daemon=True).start()
     threading.Thread(target=tail_defenseclaw_audit,args=(DEFENSECLAW_AUDIT_LOG,),daemon=True).start()
     threading.Thread(target=tail_claude_transcripts,daemon=True).start()
-    if _ao_enabled():
-        threading.Thread(target=live_scores_refresher, daemon=True).start()
     threading.Thread(target=tail_tinyproxy_log,daemon=True).start()
     for target,fn in [(a.log,tail_log),(VALIDATION_LOG,tail_validation_log),(MCP_AUDIT_LOG,tail_mcp_audit)]:
         threading.Thread(target=fn,args=(target,),daemon=True).start()
