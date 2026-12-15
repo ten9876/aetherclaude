@@ -232,6 +232,20 @@ DETECTORS = [
                "resource_identifier=None, duration='10m').publish('DefenseClaw gateway silent')",
              'DefenseClaw gateway silent', 'Critical',
              'No DefenseClaw gateway metrics for 10 minutes: the gateway, the collector or the host is down.'),
+    {'name': 'AetherClaude: dashboard not answering',
+     'description': "The collector's HTTP check of the dashboard (every 30 s) has not had a 2xx answer.",
+     'tags': ['aetherclaude'],
+     'programText': _NOT_REPORTING
+     + "S = data('httpcheck.status', filter=filter('http.url', 'http://127.0.0.1:8080/') "
+       "and filter('http.status_class', '2xx')).max().publish(label='S', enable=False)\n"
+       "detect(when(S < 1, lasting='1m'), off=when(S >= 1, lasting='2m')).publish('Dashboard not answering')\n"
+       "not_reporting.detector(stream=S, resource_identifier=None, duration='2m').publish('Dashboard check silent')",
+     'rules': [
+         {'detectLabel': 'Dashboard not answering', 'severity': 'Critical', 'notifications': [], 'disabled': False,
+          'description': 'The dashboard answered with something other than 2xx for a minute.'},
+         {'detectLabel': 'Dashboard check silent', 'severity': 'Critical', 'notifications': [], 'disabled': False,
+          'description': 'No successful HTTP check of the dashboard for 2 minutes (connection refused or reset, '
+                         'or the collector is down).'}]},
     detector('AetherClaude: dashboard metrics stopped',
              _NOT_REPORTING
              + "not_reporting.detector(stream=data('aetherclaude.posture.score').max(), "
