@@ -11,7 +11,7 @@ Points depend on the kind of action, never on its size.
 
 Collection is incremental: a cursor in the database remembers where the last
 run stopped, PR details are refetched only when the PR changed after they
-were fetched, completed CI runs and commit->PR lookups are never refetched,
+were fetched, CI verdicts are cached per run attempt, commit->PR lookups are cached,
 and fixed-URL responses are cached with their ETag so an unchanged answer
 comes back as a 304, which GitHub does not charge against the rate limit.
 Progress is committed in batches, so an interrupted backfill resumes.
@@ -45,13 +45,17 @@ BOTS = {b.lower() for b in ('aethersdr-agent[bot]', 'aethersdr-agent', 'AetherCl
                             'dependabot[bot]', 'dependabot', 'Copilot', 'copilot-pull-request-reviewer[bot]',
                             'github-actions[bot]')}
 BREAK_WORKFLOWS = ('ci.yml', 'full-suite.yml')   # run on every push to main
-INFRA_CAUSES = {'disk', 'oom', 'timeout', 'runner'}
+INFRA_CAUSES = {'disk', 'oom', 'timeout', 'runner', 'cancelled'}
+FILE_FAILURE_CAUSES = {'compile', 'link', 'configure', 'ice'}
+CODE_FAILURE_CAUSES = FILE_FAILURE_CAUSES | {'sanitizer', 'tests'}
+CODE_SIGNATURE_KINDS = CODE_FAILURE_CAUSES | {'test'}
 
 
 def informative(concl, cause):
-    """A main run that says something about the code: green, or red for a
-    reason other than the runner."""
-    return concl == 'success' or (concl == 'failure' and cause not in INFRA_CAUSES)
+    """A passing run or one with a diagnosed build or test failure."""
+    return concl == 'success' or (concl == 'failure' and cause in CODE_FAILURE_CAUSES)
+
+
 CONFIRM_LABELS = {'bug', 'enhancement'}
 SPAM_LABELS = {'spam'}          # -3, and no points for opening it
 VOID_LABELS = {'invalid'}        # no points for opening it, no penalty
@@ -270,6 +274,7 @@ MIGRATIONS = [
     'ALTER TABLE items ADD COLUMN webhook_at TEXT',     # PR state last delivered by a webhook
     'ALTER TABLE people ADD COLUMN display_name TEXT',  # for people without a GitHub login (backers)
     'ALTER TABLE items ADD COLUMN base TEXT',           # the branch a PR targets
+    'ALTER TABLE runs ADD COLUMN run_attempt INTEGER',  # GitHub keeps the run ID across re-runs
 ]
 BODIES_V = 1    # 1 = item, comment, review and discussion bodies stored
 LOGS_V = 1      # 1 = failed-job logs kept back to GitHub's 90-day retention
@@ -358,6 +363,96 @@ def store_ci_log(db, run, job, log, dg=None, tests=None):
                 run.get('head_branch'), run.get('event'), run.get('head_sha'), job.get('name'),
                 job.get('conclusion'), job.get('completed_at') or run.get('created_at'),
                 dg.get('kind'), json.dumps(tests), len(raw), zlib.compress(raw, 9)))
+
+
+def ci_failure_evidence(diagnosis, tests, job_name):
+    """The diagnosed cause and signature from a job that ran and failed."""
+    kind = diagnosis.get('kind')
+    if kind in INFRA_CAUSES:
+        return None, set()
+    if tests:
+        return 'tests', {'test:' + name for name in tests}
+    if kind in CODE_FAILURE_CAUSES:
+        file = diagnosis.get('file') if kind in FILE_FAILURE_CAUSES else None
+        detail = file.rsplit(':', 1)[0] if file else job_name or ''
+        return kind, {f'{kind}:{detail}'}
+    return None, set()
+
+
+def collect_main_ci_run(gh, db, workflow, run):
+    if run.get('status') != 'completed':
+        return
+    run_id, conclusion = run['id'], run['conclusion']
+    attempt = run.get('run_attempt') or 1
+    known = db.execute('SELECT conclusion, run_attempt FROM runs WHERE id=?', (run_id,)).fetchone()
+    if known == (conclusion, attempt):
+        return
+
+    cause, signature = None, set()
+    logs_pending = False
+    if conclusion == 'failure':
+        jobs = f'repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100'
+        for job in gh.pages(jobs):
+            if job.get('conclusion') != 'failure':
+                continue
+            steps = job.get('steps') or []
+            if not steps and 'runner_id' in job and not job['runner_id']:
+                continue
+            if any(step.get('conclusion') in ('timed_out', 'cancelled') for step in steps):
+                continue
+            try:
+                log = gh.job_log(job['id'])
+            except Exception:
+                log = ''
+            if not log:
+                logs_pending = True
+                continue
+            diagnosis = ci_diagnose._diagnose_log_clean(log) or {}
+            tests = ci_diagnose.failed_tests_from_log(log)
+            store_ci_log(db, run, job, log, diagnosis, tests)
+            job_cause, evidence = ci_failure_evidence(diagnosis, tests, job.get('name'))
+            cause = cause or job_cause
+            signature.update(evidence)
+    # Retry missing logs in the collector's lookback. Evidence from any other
+    # completed failure in the attempt is available immediately.
+    cached_attempt = None if logs_pending else attempt
+    db.execute('INSERT OR REPLACE INTO runs(id,workflow,sha,created_at,conclusion,url,cause,sig,run_attempt)'
+               ' VALUES(?,?,?,?,?,?,?,?,?)',
+               (run_id, workflow, run['head_sha'], run['created_at'], conclusion, run['html_url'],
+                cause, json.dumps(sorted(signature)), cached_attempt))
+
+
+def reclassify_ci_history(db):
+    """Recheck old charged failures against their archived job logs once."""
+    if get_state(db, 'ci_evidence_v') == '1':
+        return
+    old = {run_id: set(json.loads(sig)) for run_id, cause, sig in db.execute(
+        "SELECT id, cause, sig FROM runs WHERE conclusion='failure' AND run_attempt IS NULL AND sig IS NOT NULL"
+    ) if cause in CODE_FAILURE_CAUSES}
+    evidence = {}
+    if old:
+        for run_id, name, raw in db.execute(
+                "SELECT c.run_id, c.job_name, c.log FROM ci_logs c JOIN runs r ON r.id=c.run_id"
+                " WHERE r.conclusion='failure' AND r.run_attempt IS NULL AND c.conclusion='failure'"):
+            if run_id not in old:
+                continue
+            try:
+                log = zlib.decompress(raw).decode('utf-8', 'replace')
+            except zlib.error:
+                continue
+            diagnosis = ci_diagnose._diagnose_log_clean(log) or {}
+            tests = ci_diagnose.failed_tests_from_log(log)
+            _, signature = ci_failure_evidence(diagnosis, tests, name)
+            evidence.setdefault(run_id, set()).update(signature)
+    for run_id, signature in evidence.items():
+        # Archived logs may include several attempts. Keep only failures
+        # already recorded in the run verdict.
+        kept = sorted(old[run_id] & signature)
+        kind = kept[0].split(':', 1)[0] if kept else None
+        cause = 'tests' if kind == 'test' else kind
+        db.execute('UPDATE runs SET cause=?, sig=? WHERE id=?', (cause, json.dumps(kept), run_id))
+    set_state(db, 'ci_evidence_v', '1')
+    db.commit()
 
 
 def fill_from_cache(db):
@@ -808,6 +903,7 @@ def collect(gh, db, since):
     print(f'  step: main-branch ci verdicts ({gh.calls} calls)', file=sys.stderr, flush=True)
     # Main-branch CI verdicts (the break detector), with the cause of each
     # failure so infrastructure failures can be excluded.
+    reclassify_ci_history(db)
     # The runs API returns at most 1,000 runs per query, so long ranges are
     # fetched a month at a time.
     start = datetime.fromisoformat(since.replace('Z', '+00:00')) - timedelta(days=2)
@@ -824,40 +920,7 @@ def collect(gh, db, since):
                                 f'&created={q(span)}')
     for wf in BREAK_WORKFLOWS:
         for r in month_runs(wf):
-            if r.get('status') != 'completed':
-                continue
-            known = db.execute('SELECT cause, sig FROM runs WHERE id=?', (r['id'],)).fetchone()
-            cause, sig = known if known else (None, None)
-            if r['conclusion'] == 'failure' and sig is None:
-                # Cause (first non-infrastructure one) and the failure
-                # signature: the failing tests, else the failing file or kind.
-                # A later run in a red stretch is a new break only if its
-                # signature has something the stretch has not had yet.
-                cause, elems = 'unknown', set()
-                for j in gh.pages(f"repos/{REPO}/actions/runs/{r['id']}/jobs?per_page=100"):
-                    if j.get('conclusion') != 'failure':
-                        continue
-                    try:
-                        log = gh.job_log(j['id'])
-                    except Exception:
-                        log = ''
-                    dg = ci_diagnose._diagnose_log_clean(log) or {}
-                    kind = dg.get('kind') or 'unknown'
-                    if cause in ('unknown',) or cause in INFRA_CAUSES:
-                        cause = kind
-                    tests = ci_diagnose.failed_tests_from_log(log)
-                    if log:
-                        store_ci_log(db, r, j, log, dg, tests)
-                    if tests:
-                        elems.update('test:' + t for t in tests)
-                    elif kind in ('compile', 'link', 'configure', 'ice') and dg.get('file'):
-                        elems.add(f"{kind}:{dg['file'].rsplit(':', 1)[0]}")
-                    else:
-                        elems.add(f"{kind}:{j.get('name', '')}")
-                sig = json.dumps(sorted(elems))
-            db.execute('INSERT OR REPLACE INTO runs(id,workflow,sha,created_at,conclusion,url,cause,sig)'
-                       ' VALUES(?,?,?,?,?,?,?,?)',
-                       (r['id'], wf, r['head_sha'], r['created_at'], r['conclusion'], r['html_url'], cause, sig))
+            collect_main_ci_run(gh, db, wf, r)
         db.commit()
 
     print(f'  step: failed ci job logs ({gh.calls} calls)', file=sys.stderr, flush=True)
@@ -948,11 +1011,13 @@ def collect(gh, db, since):
     needed = set()
     for wf in BREAK_WORKFLOWS:
         prev = None
-        for sha, concl in db.execute('SELECT sha, conclusion FROM runs WHERE workflow=? ORDER BY created_at', (wf,)):
+        for sha, concl, cause in db.execute('SELECT sha, conclusion, cause FROM runs WHERE workflow=?'
+                                           ' ORDER BY created_at', (wf,)):
+            if not informative(concl, cause):
+                continue
             if concl == 'failure' or (concl == 'success' and prev == 'failure'):
                 needed.add(sha)
-            if concl in ('success', 'failure'):
-                prev = concl
+            prev = concl
     for sha in sorted(needed):
         if db.execute('SELECT 1 FROM state WHERE name=?', ('pr_of:' + sha,)).fetchone():
             continue
@@ -1209,8 +1274,8 @@ def score(db):
     # Breaking main, per workflow in push order. The first failure after a
     # green run is a break; while main stays red, a later run is a break too
     # if it fails something new: a test (or error) not already failing at any
-    # point since main went red. Infrastructure failures are skipped. A
-    # commit that breaks both workflows counts once.
+    # point since main went red. Only diagnosed build or test failures count.
+    # A commit that breaks both workflows counts once.
     runs = db.execute('SELECT id, workflow, sha, created_at, conclusion, url, cause, sig FROM runs'
                       ' ORDER BY created_at').fetchall()
     pr_of = {k[6:]: v for k, v in db.execute("SELECT name, value FROM state WHERE name LIKE 'pr_of:%'")}
@@ -1228,7 +1293,9 @@ def score(db):
                     ob['fixed_pr'] = int(pr_of.get(sha) or 0) or None
                 stretch, open_breaks, seen_green = set(), [], True
                 continue
-            elems = set(json.loads(sig or '[]')) or {f'{cause}:'}
+            # Old signatures can include an unrelated outage in another job.
+            elems = {entry for entry in json.loads(sig or '[]')
+                     if entry.split(':', 1)[0] in CODE_SIGNATURE_KINDS} or {f'{cause}:'}
             new = elems - stretch
             if seen_green and new:
                 b = {'sha': sha, 'at': at, 'url': url, 'workflow': wf, 'cause': cause,

@@ -252,9 +252,9 @@ tr.ev td{background:rgba(6,11,19,.55)}
 <p>Points add up along the way, and several people earn from the same fix. Follow one bug through:</p>
 <div id="rules-stack"></div>
 <h3>Breaking main</h3><div id="rules-lose"></div>
-<ul><li>A <b>break</b> is the first failed CI or Full Suite run on <code>main</code> after a green one, charged to the PR whose commit it ran on.</li>
+<ul><li>A <b>break</b> starts with the first diagnosed build or test failure in CI or Full Suite on <code>main</code> after a green run. If only one commit landed between those runs, the PR that brought it in can be charged.</li>
 <li>While <code>main</code> is already red, a later PR is a break too if it makes something <b>new</b> fail: a test that hasn't failed since <code>main</code> went red. Merging into a red <code>main</code> without breaking anything further costs nothing.</li>
-<li>Runner problems (out of disk or memory, timeouts, a lost runner) and failures that pass when re-run don't count.</li>
+<li>Runner shortages, lost runners, jobs that run out of disk or memory, job timeouts, and failures without a build or test diagnosis earn no penalties. A passing rerun clears the break for that run.</li>
 <li>Only approvals of the code that was actually merged count. An approval of an earlier push, or one GitHub dismissed, doesn't.</li>
 <li>Authoring and approving are separate faults: an author who also approves or merges their own break pays both penalties. Of approving and merging, only the larger counts.</li></ul>
 <h3>Fair play</h3>

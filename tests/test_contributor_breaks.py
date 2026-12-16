@@ -14,6 +14,8 @@ Covers:
   - a one-commit span blames the run's PR (author, merger, approver)
   - a two-commit span records the break, unattributed, with no penalty
   - a span that was never collected keeps the run's PR
+  - runner outages, timeouts and undiagnosed failures don't affect points
+  - mixed job results keep only diagnosed breaks, including in archived runs
 """
 import importlib.util
 import os
@@ -126,6 +128,86 @@ db, _ = fresh(3)
 db.execute("DELETE FROM state WHERE name='span:r1..r2'")
 led, _ = cp.score(db)
 check('uncollected span keeps the PR', ('bob', 'break_author', 'pr#22') in penalties(led))
+
+
+class FakeJobs:
+    def __init__(self, jobs, logs):
+        self.jobs, self.logs = jobs, logs
+        self.job_requests, self.log_requests = [], []
+
+    def pages(self, path):
+        self.job_requests.append(path)
+        yield from self.jobs
+
+    def job_log(self, job_id):
+        self.log_requests.append(job_id)
+        return self.logs[job_id]
+
+
+run = {'id': 2, 'status': 'completed', 'conclusion': 'failure', 'run_attempt': 1, 'head_sha': 'r1',
+       'created_at': '2026-10-20T11:00:00Z', 'html_url': 'https://example/runs/2', 'head_branch': 'main'}
+job = {'id': 101, 'name': 'build', 'conclusion': 'failure', 'runner_id': 17}
+compile_error = 'src/radio.cpp:20:8: error: undeclared identifier\n'
+no_runner = '##[error]The job was not acquired by Runner of type hosted even after multiple attempts.\n'
+job_timeout = '##[error]The job has exceeded the maximum execution time.\n'
+
+# Replace the first failure under test, followed by a green run mapped to a PR.
+db, _ = fresh(1)
+db.execute("UPDATE runs SET conclusion='success', cause=NULL, sig='[]' WHERE id=4")
+for description, data, log in (
+    ('runner not allocated', {'runner_id': None}, ''),
+    ('runner shortage in the job log', {}, compile_error + no_runner),
+    ('job-level timeout', {'conclusion': 'timed_out'}, compile_error),
+    ('step timeout in a failed job', {'steps': [{'conclusion': 'timed_out'}]}, compile_error),
+    ('timeout in the job log', {}, compile_error + job_timeout),
+    ('cancelled job log', {}, compile_error + '##[error]The operation was canceled.\n'),
+    ('generic job error', {}, '##[error]Process completed with exit code 1.\n'),
+    ('missing log', {}, ''),
+):
+    db.execute('UPDATE runs SET run_attempt=NULL WHERE id=2')
+    gh = FakeJobs([dict(job, **data)], {job['id']: log})
+    cp.collect_main_ci_run(gh, db, 'full-suite.yml', run)
+    led, breaks = cp.score(db)
+    check(f'{description} does not count as a break', not breaks and not penalties(led))
+    check(f'{description} earns no repair points', not any(e[1] == 'main_fixed' for e in led))
+
+# The missing log is retried; an actual test failure in a separate job
+# still counts, regardless of which job GitHub lists first.
+timed_out = dict(job, id=102, name='macOS', conclusion='timed_out')
+failed_test = 'The following tests FAILED:\n  1 - TestRadio (Timeout)\n'
+gh = FakeJobs([timed_out, job], {101: failed_test})
+cp.collect_main_ci_run(gh, db, 'full-suite.yml', run)
+led, breaks = cp.score(db)
+check('test timeout counts when the job returns a test failure',
+      len(breaks) == 1 and breaks[0]['new'] == ['TestRadio'] and ('alice', 'break_author', 'pr#21') in penalties(led))
+check('only failing jobs with runner evidence are diagnosed', gh.log_requests == [101])
+cp.collect_main_ci_run(gh, db, 'full-suite.yml', run)
+check('classified attempt is cached', len(gh.job_requests) == 1)
+
+retry = FakeJobs([timed_out], {})
+cp.collect_main_ci_run(retry, db, 'full-suite.yml', dict(run, run_attempt=2))
+check('rerun uses its own jobs and replaces the previous verdict',
+      retry.job_requests == [f'repos/{cp.REPO}/actions/runs/2/attempts/2/jobs?per_page=100'] and not cp.score(db)[1])
+
+# An archived verdict could include a generic failure or compiler output
+# from a job that GitHub never completed. Rechecking keeps actual failures.
+db, _ = fresh(1)
+db.execute('UPDATE runs SET cause=?, sig=? WHERE id=2', ('compile', '["compile:src/radio.cpp"]'))
+cp.store_ci_log(db, run, job, compile_error + no_runner)
+second_run = dict(run, id=4, head_sha='r2')
+cp.store_ci_log(db, second_run, dict(job, id=103), 'The following tests FAILED:\n  2 - new_test (Failed)\n')
+cp.store_ci_log(db, second_run, dict(job, id=104), job_timeout)
+db.execute('UPDATE runs SET sig=? WHERE id=4', ('["test:new_test", "timeout:macOS"]',))
+cp.reclassify_ci_history(db)
+led, breaks = cp.score(db)
+check('archive recheck clears mistaken historical deductions', not any(ref == 'pr#21' for _, _, ref in penalties(led)))
+check('archive recheck retains independent test evidence',
+      len(breaks) == 1 and breaks[0]['pr'] == 22 and breaks[0]['new'] == ['new_test'])
+changes = db.total_changes
+cp.reclassify_ci_history(db)
+check('archive recheck runs once', db.total_changes == changes)
+db.execute('UPDATE runs SET cause=?, sig=? WHERE id=2', ('unknown', '["unknown:build"]'))
+check('legacy unknown failures are ignored without a backfill', [b['pr'] for b in cp.score(db)[1]] == [22])
 
 if failures:
     for f in failures:

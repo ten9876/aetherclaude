@@ -137,11 +137,12 @@ The rules popup on the page builds this example from the live point values.
 | Issue or PR labelled `spam` | −3 (and no points for opening it) |
 | Issue or PR labelled `invalid` | no points for opening it, no penalty |
 
-- A **break** is the first failed `CI` or `Full Suite` run on `main` after a
-  green one. The PR is the one that commit came from, when it is the only
-  commit since the run before. When several commits landed between two runs
-  (a backlogged queue can skip a commit's run), any of them could have
-  caused it: the break is recorded with its range, and nobody is penalized.
+- A **break** starts with the first diagnosed build or test failure in `CI`
+  or `Full Suite` on `main` after a green run. The PR is the one that commit
+  came from, when it is the only commit since the run before. When several
+  commits landed between two runs (a backlogged queue can skip a commit's
+  run), any of them could have caused it. The break is recorded with its
+  range, and nobody is penalized.
 - While `main` is already red, a later commit is a break too if its run fails
   something **new**: a test (or, for build failures, a file) that has not
   failed at any point since `main` went red. Landing into a red `main`
@@ -149,9 +150,9 @@ The rules popup on the page builds this example from the live point values.
   between runs during the stretch is not counted twice.
 - Whoever turns `main` green again earns "fixed main" once per green run,
   however many breaks it closes.
-- Failures caused by the runner rather than the code (out of disk, out of
-  memory, timeout, lost runner) don't count, and neither do failures that pass
-  when re-run (a re-run that passes replaces the failure).
+- Runner shortages, lost runners, out-of-disk or out-of-memory failures, job
+  timeouts, and failures without a build or test diagnosis carry no penalty.
+  A passing rerun clears the break for that run.
 - Only approvals of the commit that was merged count; an approval of an
   earlier push, or one GitHub dismissed, does not.
 - An admin merge, with no one else's approval of the merged commit, counts

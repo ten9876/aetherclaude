@@ -34,12 +34,20 @@ def _diagnose_log(log):
     if m:
         return {'kind': 'oom', 'summary': 'out of memory (compiler killed)', 'file': file_near(i),
                 'detail': lines[i].strip()[:240]}
-    i, m = first(r'has exceeded the maximum execution time|The job was canceled because .*timeout|timed out after')
+    i, m = first(r'(?i)(?:reached|exceeded) the maximum execution time|the job was cancel+ed because .*timeout'
+                 r'|\b(?:job|step|workflow|runner|the action)\b.*\btimed out\b'
+                 r'|^\s*(?:##\[error\]\s*)?(?:error:\s*)?(?:timeout reached|timed out after)')
     if m:
         return {'kind': 'timeout', 'summary': 'timed out', 'file': None, 'detail': lines[i].strip()[:240]}
-    i, m = first(r'lost communication with the server|The runner has received a shutdown signal|runner .* did not respond')
+    i, m = first(r'(?i)lost communication with the server|the runner has received a shutdown signal'
+                 r'|runner .* did not respond|job was not (?:acquired|picked up) by (?:a )?runner'
+                 r'|no (?:online |available |(?:github-)?hosted )*runners? (?:(?:is |are )?(?:available|found)|match)'
+                 r'|(?:failed|unable) to provision (?:a |the )?(?:hosted )?runner')
     if m:
         return {'kind': 'runner', 'summary': 'runner lost', 'file': None, 'detail': lines[i].strip()[:240]}
+    i, m = first(r'(?i)^##\[error\]\s*(?:the )?(?:operation|job|step|workflow) was cancel+ed\.?$')
+    if m:
+        return {'kind': 'cancelled', 'summary': 'job cancelled', 'file': None, 'detail': lines[i].strip()[:240]}
     i, m = first(r'internal compiler error')
     if m:
         return {'kind': 'ice', 'summary': 'internal compiler error', 'file': file_near(i),
