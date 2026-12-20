@@ -277,6 +277,7 @@ while IFS= read -r issue; do
         "ISSUE_TITLE" "$title" \
         "ISSUE_BODY" "$issue_body" \
         "ISSUE_COMMENTS" "$issue_comments" \
+        "ATTACHMENTS" "" \
         "WORKSPACE" "$WORKSPACE" \
         "RETRY_CONTEXT" "")
 

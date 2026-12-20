@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule AetherClaude antares-sweep
+
+[Timer]
+OnCalendar=02:00
+Unit=ac-task@antares-sweep.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target
