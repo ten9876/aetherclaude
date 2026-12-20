@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Foundry Validator (prototype) — turn an Antares Detector finding into ground
 # truth by executing the REAL code under AddressSanitizer + UndefinedBehavior-
 # Sanitizer against crafted malicious input.
@@ -12,7 +12,7 @@
 #
 # This is a prototype wired for the AdifParser finding; the build list
 # (--file / --stub) is finding-specific, everything else is reusable. It builds
-# locally (Homebrew Qt); the production testbed build belongs in CI/Docker.
+# locally (the host profile's Qt); the production testbed build belongs in CI/Docker.
 #
 # Usage:
 #   validate-finding.sh --repo <dir> [--cwe CWE-787] [--out verdict.json]
@@ -28,6 +28,7 @@ CONTROL="valid.adi"                     # must parse cleanly (valid use preserve
 _src="${BASH_SOURCE[0]:-$0}"
 while [ -L "$_src" ]; do _d="$(cd -P "$(dirname "$_src")" && pwd)"; _src="$(readlink "$_src")"; case "$_src" in /*) ;; *) _src="$_d/$_src";; esac; done
 SELF_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+source "$SELF_DIR/ac-host.sh" || exit 2
 HARNESS="$SELF_DIR/../tools/validator/adif_validate.cpp"
 CORPUS="$SELF_DIR/../tools/validator/corpus"
 while [ $# -gt 0 ]; do
@@ -41,17 +42,16 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+[ -n "$OUT" ] && rm -f "$OUT"   # never leave an earlier run's verdict
 [ -n "$REPO" ] || { echo "need --repo <AetherSDR checkout>" >&2; exit 2; }
 [ -d "$REPO/src" ] || { echo "no src/ under $REPO" >&2; exit 2; }
 [ -f "$HARNESS" ] || { echo "missing harness $HARNESS" >&2; exit 2; }
 [ -d "$CORPUS" ] || { echo "missing corpus dir $CORPUS" >&2; exit 2; }
 
-QT="$(/opt/homebrew/bin/brew --prefix qt 2>/dev/null || echo /opt/homebrew/opt/qt)"
-MOC="$QT/share/qt/libexec/moc"; [ -x "$MOC" ] || MOC="$QT/bin/moc"
-[ -x "$MOC" ] || { echo "moc not found under $QT" >&2; exit 2; }
-CXX="${CXX:-/usr/bin/clang++}"
+source "$SELF_DIR/validator-toolchain.sh" || { echo "Qt moc or LLVM clang++ not found" >&2; exit 3; }
+CXX="${CXX:-$LLVM_CXX}"
 
-BUILD="$(mktemp -d -t validator.XXXXXX)"
+BUILD="$(mktemp -d -t validator.XXXXXX)" || exit 3
 trap 'rm -rf "$BUILD"' EXIT
 
 # One-symbol stub for the null-guarded DXCC branch so we link JUST AdifParser
@@ -68,16 +68,12 @@ CPP
   || { echo "moc failed:"; cat "$BUILD/moc.err"; exit 3; }
 
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
-# Homebrew Qt6 on macOS ships frameworks — bare <QString> resolves via the
-# framework's Headers dir; linking is -F<libdir> -framework QtCore.
-INC="-I$REPO/src -F$QT/lib -I$QT/lib/QtCore.framework/Headers"
-FW="-F$QT/lib -framework QtCore"
 BIN="$BUILD/validate_bin"
 
 echo "== building $FILE + driver under ASan+UBSan =="
-if ! "$CXX" -std=c++20 -g $SAN $INC \
+if ! "$CXX" -std=c++20 -g $SAN -I"$REPO/src" "${QT_INC[@]}" \
       "$REPO/$FILE" "$BUILD/moc_AdifParser.cpp" "$BUILD/stubs.cpp" "$HARNESS" \
-      $FW -o "$BIN" 2>"$BUILD/build.err"; then
+      "${QT_LINK[@]}" -o "$BIN" 2>"$BUILD/build.err"; then
   echo "BUILD FAILED:"; tail -30 "$BUILD/build.err"; exit 3
 fi
 echo "  built: $BIN"
@@ -103,6 +99,10 @@ for f in "$CORPUS"/*.adi; do
     verdict="TRIP"; [ "$name" != "$CONTROL" ] && confirmed=1
     [ "$name" = "$CONTROL" ] && control_ok="no"
     printf '  [TRIP ] %-18s exit=%s  %s\n' "$name" "$code" "$trip"
+  elif [ "$code" -ne 0 ]; then
+    echo "NO VERDICT: $name exited $code without a sanitizer report" >&2
+    tail -5 "$log" >&2
+    exit 3
   else
     verdict="CLEAN"
     [ "$name" = "$CONTROL" ] && control_ok="yes"

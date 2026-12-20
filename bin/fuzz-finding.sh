@@ -1,13 +1,14 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Foundry Validator (fuzzing mode) — confirm/refute an Antares Detector finding
 # by letting libFuzzer GENERATE inputs against the real code under ASan+UBSan.
 #
 # Unlike validate-finding.sh (fixed corpus), this seeds libFuzzer with one valid
 # input + an ADIF token dictionary and lets it DISCOVER the crashing input on
 # its own, then saves the reproducer. A sanitizer trip => CONFIRMED (with the
-# reproducing bytes); a clean run within the time budget => UNCONFIRMED.
+# reproducing bytes); a clean run within the time budget => UNCONFIRMED. A run
+# that fails to build or execute any input gives no verdict and exits 3.
 #
-# Apple clang ships no libFuzzer runtime, so this uses Homebrew LLVM clang.
+# Uses the host profile's LLVM clang: Apple clang ships no libFuzzer runtime.
 #
 # Usage:
 #   fuzz-finding.sh --repo <AetherSDR> [--file src/core/AdifParser.cpp]
@@ -20,6 +21,7 @@ FILE="src/core/AdifParser.cpp"
 _src="${BASH_SOURCE[0]:-$0}"
 while [ -L "$_src" ]; do _d="$(cd -P "$(dirname "$_src")" && pwd)"; _src="$(readlink "$_src")"; case "$_src" in /*) ;; *) _src="$_d/$_src";; esac; done
 SELF_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+source "$SELF_DIR/ac-host.sh" || exit 2
 HARNESS="$SELF_DIR/../tools/validator/adif_fuzz.cpp"
 DICT="$SELF_DIR/../tools/validator/adif.dict"
 SEED="$SELF_DIR/../tools/validator/corpus/valid.adi"   # seed only VALID input
@@ -36,18 +38,13 @@ while [ $# -gt 0 ]; do
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+[ -n "$OUT" ] && rm -f "$OUT"   # never leave an earlier run's verdict
 [ -n "$REPO" ] && [ -d "$REPO/src" ] || { echo "need --repo <AetherSDR checkout>" >&2; exit 2; }
 [ -f "$HARNESS" ] || { echo "missing harness $HARNESS" >&2; exit 2; }
 
-QT="$(/opt/homebrew/bin/brew --prefix qt 2>/dev/null || echo /opt/homebrew/opt/qt)"
-LLVM="$(/opt/homebrew/bin/brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)"
-CXX="$LLVM/bin/clang++"
-MOC="$QT/share/qt/libexec/moc"; [ -x "$MOC" ] || MOC="$QT/bin/moc"
-[ -x "$CXX" ] || { echo "LLVM clang not found at $CXX (brew install llvm)" >&2; exit 3; }
-[ -x "$MOC" ] || { echo "moc not found under $QT" >&2; exit 2; }
-SDK="$(xcrun --show-sdk-path 2>/dev/null)"
+source "$SELF_DIR/validator-toolchain.sh" || { echo "Qt moc or LLVM clang++ not found" >&2; exit 3; }
 
-BUILD="$(mktemp -d -t fuzz.XXXXXX)"; ART="$BUILD/artifacts"; CORP="$BUILD/corpus"
+BUILD="$(mktemp -d -t fuzz.XXXXXX)" || exit 3; ART="$BUILD/artifacts"; CORP="$BUILD/corpus"
 mkdir -p "$ART" "$CORP"
 trap 'rm -rf "$BUILD"' EXIT
 [ -f "$SEED" ] && cp "$SEED" "$CORP/" 2>/dev/null || true
@@ -63,14 +60,12 @@ CPP
   || { echo "moc failed:"; cat "$BUILD/moc.err"; exit 3; }
 
 SAN="-fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g"
-INC="-I$REPO/src -F$QT/lib -I$QT/lib/QtCore.framework/Headers"
-[ -n "$SDK" ] && INC="$INC -isysroot $SDK"
 BIN="$BUILD/fuzz_bin"
 
 echo "== building libFuzzer target ($FILE) under fuzzer+ASan+UBSan =="
-if ! "$CXX" -std=c++20 -stdlib=libc++ $SAN $INC \
+if ! "$LLVM_CXX" -std=c++20 $SAN -I"$REPO/src" "${QT_INC[@]}" \
       "$REPO/$FILE" "$BUILD/moc_AdifParser.cpp" "$BUILD/stubs.cpp" "$HARNESS" \
-      -F"$QT/lib" -framework QtCore -o "$BIN" 2>"$BUILD/build.err"; then
+      "${QT_LINK[@]}" -o "$BIN" 2>"$BUILD/build.err"; then
   echo "BUILD FAILED:"; tail -30 "$BUILD/build.err"; exit 3
 fi
 echo "  built: $BIN"
@@ -81,7 +76,7 @@ DICT_ARG=""; [ -f "$DICT" ] && DICT_ARG="-dict=$DICT"
 
 echo "== fuzzing for ${SECS}s (seed: valid ADIF only; fuzzer must discover the bug) =="
 run_log="$BUILD/fuzz.log"
-"$BIN" -max_total_time="$SECS" -timeout=10 -rss_limit_mb=4096 -print_final_stats=1 \
+TMPDIR="$BUILD" "$BIN" -max_total_time="$SECS" -timeout=10 -rss_limit_mb=4096 -print_final_stats=1 \
        -artifact_prefix="$ART/" $DICT_ARG "$CORP" >"$run_log" 2>&1
 code=$?
 
@@ -98,6 +93,10 @@ if [ -n "$crash" ] || [ -n "$trip" ]; then
   echo "== VERDICT: CONFIRMED  ($CWE @ $FILE) after ~${execs:-?} execs =="
   echo "   trip:   ${trip:-<deadly signal>}"
   echo "   repro:  ${repro_txt:-n/a}"
+elif [ "$code" -ne 0 ] || [ "${execs:-0}" -eq 0 ]; then
+  echo "NO VERDICT: the fuzzer exited $code after ${execs:-0} inputs" >&2
+  tail -15 "$run_log" >&2
+  exit 3
 else
   overall="UNCONFIRMED"
   echo ""

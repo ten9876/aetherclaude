@@ -446,7 +446,7 @@ run_antares_pr() {
 #
 # Coverage is a REGISTRY: only files with a committed harness are validated
 # (currently just AdifParser); everything else is a quiet no-op. Needs the
-# local build toolchain (Homebrew Qt + clang) — skips if absent.
+# local build toolchain (Qt + LLVM clang) — skips if absent.
 #
 # Reads the Antares per-issue cache (candidates), runs bin/validate-finding.sh,
 # records a 'validate' action, and merges the verdict back into the cache so the
@@ -465,16 +465,7 @@ run_validator() {
     [ -s "$cache" ] || return 0
     [ -x "$validator" ] || return 0
     case "$(jq -r '.verdict // ""' "$cache" 2>/dev/null)" in vulnerable|localized) ;; *) return 0 ;; esac
-    # Toolchain presence by directory, not brew's exit code (brew is owned by
-    # another user and may return non-zero for the agent even when installed).
-    local qtprefix llvmprefix
-    qtprefix=$TOOL_QT_PREFIX
-    llvmprefix=$TOOL_LLVM_PREFIX
-    if [[ $OSTYPE == darwin* ]]; then
-        qtprefix="$(/opt/homebrew/bin/brew --prefix qt 2>/dev/null || echo "$TOOL_QT_PREFIX")"
-        llvmprefix="$(/opt/homebrew/bin/brew --prefix llvm 2>/dev/null || echo "$TOOL_LLVM_PREFIX")"
-    fi
-    [ -d "$qtprefix/lib/QtCore.framework" ] && [ -x "$llvmprefix/bin/clang++" ] || {
+    ( source "$AC_BIN/validator-toolchain.sh" ) || {
         log "VALIDATOR: no Qt/LLVM toolchain — skipping #${number}"; return 0; }
     local tools="$AC_ROOT/tools/validator"
     [ -d "$tools" ] || return 0

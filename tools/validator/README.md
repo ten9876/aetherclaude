@@ -21,7 +21,7 @@ Detector (Antares-1B)  ──►  Validator  ──►  CONFIRMED / UNCONFIRMED 
 
 ## Run it
 ```bash
-# needs Homebrew Qt (brew install qt) + clang
+# needs Qt 6 and LLVM clang at the prefixes in config/host/
 bin/validate-finding.sh --repo /path/to/AetherSDR --cwe CWE-787 --out verdict.json
 ```
 
@@ -43,7 +43,7 @@ clean while the control still parses — confirming the exploit *and* the patch.
   spot. Deep DSP paths (`AudioEngine` memcpy, PLC) that need a live audio/VITA
   stream would be driven via the AetherSDR **automation bridge** (`AutomationServer`,
   a headless `AETHER_MCP_TOKEN` control channel) or a targeted libFuzzer harness.
-- **Build home.** This prototype builds locally against Homebrew Qt. The
+- **Build home.** This prototype builds locally against the host's Qt. The
   production testbed build belongs in **CI/Docker** (where AetherSDR already
   builds), instrumented with `-fsanitize=address,undefined`.
 - The build list (`--file`, the `CtyDatParser` stub) is finding-specific; the
