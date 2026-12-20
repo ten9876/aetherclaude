@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,13 @@ class Report(unittest.TestCase):
         self.assertEqual([f['test'] for f in r['failed']], ['new'])
         self.assertIn('src/a.cpp:3', r['failed'][0]['frames'][0])
         self.assertEqual(r['new_warnings'], ['src/b.cpp: shadowed'])
+
+    def test_a_commit_being_searched_must_fail_twice(self):
+        self.write('tests.xml', junit(old='x', new='x', once='x', later='', good=''))
+        self.assertEqual(report.summarise('commit-' + 'a' * 40, 'tests')['state'], 'error')   # the second run is missing
+        self.write('again.xml', junit(old='x', new='x', once='', later='x', good=''))
+        r = report.summarise('commit-' + 'a' * 40, 'tests')
+        self.assertEqual((r['known'], [f['test'] for f in r['failed']], r['flaky']), (['old'], ['new'], ['later', 'once']))
 
     def test_offsets_become_source_lines(self):
         text = '    #0 0x1 in main (/srv/build/out/t+0xab) (BuildId: 1)\n    #1 0x2 in f (/usr/lib/x.so+0x1)'
@@ -334,7 +343,10 @@ class Wiring(unittest.TestCase):
         self.assertEqual(dispatch.unit_for('check-pr-7'), 'ac-check@pr-7.service')
         self.assertEqual(dispatch.unit_for('check-issue-7'), 'ac-check@issue-7.service')
         self.assertEqual(dispatch.unit_for('verify-pr-7'), 'ac-pr-check@7.service')
-        for key in ('check-main', 'check-pr-0', 'verify-pr-', 'check-pr-7/..', 'verify-issue-7'):
+        self.assertEqual(dispatch.unit_for('check-commit-' + 'a' * 40), f"ac-check@commit-{'a' * 40}.service")
+        self.assertEqual(dispatch.unit_for('find-breaks'), 'ac-break-finder.service')
+        for key in ('check-main', 'check-pr-0', 'verify-pr-', 'check-pr-7/..', 'verify-issue-7', 'check-commit-main',
+                    'check-commit-' + 'a' * 41, 'find-breaks-1'):
             with self.assertRaises(ValueError):
                 dispatch.unit_for(key)
 
@@ -344,6 +356,28 @@ class Wiring(unittest.TestCase):
                      'BindReadOnlyPaths=/srv/aetherclaude/checks/base:/srv/base'):
             self.assertIn(line, unit)
         self.assertFalse([l for l in unit if l.startswith('BindPaths') and '/base' in l])
+
+    def test_builds_take_separate_lanes(self):
+        script = (ROOT / 'bin/debug-build.sh').read_text()
+        lanes = int(re.search(r'(?m)^LANES=(\d+)$', script)[1])
+        made = (ROOT / 'config/host/aetherclaude.tmpfiles').read_text()
+        self.assertEqual(re.findall(r'checks/lock/lane-(\d+) 0666', made), [str(n + 1) for n in range(lanes)])
+        unit = (ROOT / 'config/systemd/ac-check@.service').read_text()
+        self.assertIn('BindPaths=/var/lib/ac-scratch/%i:/srv/build\n', unit)
+        self.assertIn('StateDirectory=ac-check/%i ac-scratch/%i\n', unit)
+        take = script[script.index('take_lane() {'):script.index('\n}\n', script.index('take_lane() {')) + 3]
+        with tempfile.TemporaryDirectory() as d:
+            take = take.replace('/srv/lock', d)
+            start = lambda: subprocess.Popen(['bash', '-c', f'LANES={lanes}\n{take}take_lane; echo $n; read x'],
+                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            running = [start() for _ in range(lanes)]
+            self.assertEqual(len({p.stdout.readline() for p in running}), 1)   # 'n' is local
+            waiting = start()
+            self.assertEqual(select.select([waiting.stdout], [], [], 1)[0], [])
+            running[0].communicate('done\n')
+            self.assertTrue(select.select([waiting.stdout], [], [], 20)[0])
+            for p in (*running[1:], waiting):
+                p.communicate('done\n')
 
     def test_slots_are_put_back(self):
         with tempfile.TemporaryDirectory() as d:

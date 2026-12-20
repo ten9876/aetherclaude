@@ -153,8 +153,10 @@ def host_changes(tree, root='/'):
 def dashboard_files(tree):
     """The dashboard and every helper module it names."""
     main = Path(tree, 'bin/tetragon-dashboard.py')
-    words = set(re.findall(r'\w+', main.read_text())) if main.is_file() else set()
-    return {'bin/tetragon-dashboard.py'} | {f'bin/{p.name}' for p in Path(tree, 'bin').glob('*.py') if p.stem in words}
+    text = main.read_text() if main.is_file() else ''
+    words = set(re.findall(r'\w+', text))
+    return {'bin/tetragon-dashboard.py'} | {f'bin/{p.name}' for p in Path(tree, 'bin').glob('*.py')
+                                            if p.stem in words or f"__file__)), '{p.name}')" in text}
 
 
 def plan_actions(tree, tree_changed, host_changed):

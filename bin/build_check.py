@@ -189,20 +189,24 @@ def build(name, repo, commit):
         if merge.returncode not in (0, 1):
             return {'state': 'error', 'errors': ['the merge with main could not be prepared']}
         tree = merge.stdout.split()[0] if merge.returncode == 0 else commit
-        tar = CHECKS / f'in/{name}.tar'
-        try:
-            git('archive', '-o', str(tar), tree, cwd=repo)
-            started = time.time()
-            if send(f'check-{name}') != 'queued':
-                return {'state': 'error', 'errors': ['the build could not be started']}
-            if not wait_for(f'ac-check@{name}.service', BUILD_LIMIT):
-                return {'state': 'error', 'errors': ['the build did not end in time']}
-        finally:
-            tar.unlink(missing_ok=True)
-        path = RESULTS / name / 'result.json'
-        fresh = path.is_file() and path.lstat().st_mtime >= started - 2
-        result = against(parse_result(read_json(path) if fresh else {}), baseline)
-        return {**result, 'merged': merge.returncode == 0, 'base': base}
+        return {**against(run_build(name, repo, tree), baseline), 'merged': merge.returncode == 0, 'base': base}
+
+
+def run_build(name, repo, tree):
+    """Build and test exactly these files in the sandbox."""
+    tar = CHECKS / f'in/{name}.tar'
+    try:
+        git('archive', '-o', str(tar), tree, cwd=repo)
+        started = time.time()
+        if send(f'check-{name}') != 'queued':
+            return {'state': 'error', 'errors': ['the build could not be started']}
+        if not wait_for(f'ac-check@{name}.service', BUILD_LIMIT):
+            return {'state': 'error', 'errors': ['the build did not end in time']}
+    finally:
+        tar.unlink(missing_ok=True)
+    path = RESULTS / name / 'result.json'
+    fresh = path.is_file() and path.lstat().st_mtime >= started - 2
+    return parse_result(read_json(path) if fresh else {})
 
 
 def against(result, baseline):

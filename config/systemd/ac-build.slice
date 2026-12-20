@@ -2,8 +2,8 @@
 Description=AetherClaude Ninja builds
 
 [Slice]
-CPUQuota=1200%
-MemoryHigh=20G
-MemoryMax=24G
-TasksMax=512
+CPUQuota=2400%
+MemoryHigh=44G
+MemoryMax=48G
+TasksMax=1536
 IOWeight=25

@@ -41,7 +41,8 @@ class Plan(unittest.TestCase):
 
     def test_dashboard_restarts_only_for_its_files(self):
         restart = 'systemctl try-restart ac-dashboard.service'
-        for path in ('bin/tetragon-dashboard.py', 'bin/ci_diagnose.py', 'bin/ac_host.py', 'config/host/linux.env'):
+        for path in ('bin/tetragon-dashboard.py', 'bin/ci_diagnose.py', 'bin/ac_host.py', 'bin/contributor-points.py',
+                     'config/host/linux.env'):
             self.assertIn(restart, self.steps(tree=[path]), path)
         self.assertEqual(self.steps(tree=['bin/run-agent.sh', 'skills/review-pr.md', 'README.md']), [])
 
