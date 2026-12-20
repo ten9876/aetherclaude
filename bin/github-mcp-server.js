@@ -35,7 +35,7 @@ function reserveRate(limits) {
     return () => { for (const [key] of limits) rateLimits[key].push(Date.now()); };
 }
 
-const CRED_RE = [/ghp_[A-Za-z0-9]{36}/, /ghs_[A-Za-z0-9]{36}/, /github_pat_[A-Za-z0-9_]{80,}/, /sk-ant-[A-Za-z0-9\-]{40,}/, /-----BEGIN.*PRIVATE KEY-----/, /AKIA[A-Z0-9]{16}/];
+const CRED_RE = [/ghp_[A-Za-z0-9]{36}/, /ghs_[A-Za-z0-9]{36}/, /ghs_[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]{10}/, /github_pat_[A-Za-z0-9_]{80,}/, /sk-ant-[A-Za-z0-9_\-]{40,}/, /-----BEGIN.*PRIVATE KEY-----/, /AKIA[A-Z0-9]{16}/];
 
 // The patterns above match known vendor credential shapes. Configured values
 // are opaque strings that no such pattern recognises, so scan for the literal
@@ -114,7 +114,7 @@ function loadEnv() {
 }
 
 function audit(op, args, result) {
-    const safe = String(result).replace(/ghp_[A-Za-z0-9]{36}/g,'ghp_***').replace(/ghs_[A-Za-z0-9]{36}/g,'ghs_***').replace(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g,'***jwt***').substring(0,200);
+    const safe = String(result).replace(/ghp_[A-Za-z0-9]{36}/g,'ghp_***').replace(/ghs_[A-Za-z0-9_.-]{36,}/g,'ghs_***').replace(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g,'***jwt***').substring(0,200);
     const nums = {};
     if (typeof args === 'object' && args) {
         for (const k of ['issue_number','pr_number','discussion_number','discussion_id','sha','run_id','max_results','query','title','head','base']) {

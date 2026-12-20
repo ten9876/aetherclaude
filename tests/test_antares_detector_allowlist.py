@@ -75,6 +75,11 @@ try:
         'tree -L 2 src',
         'diff src/a.cpp src/a.cpp',
         'file src/a.cpp',
+        'file --brief src/a.cpp',
+        'sort --reverse --unique src/a.cpp',
+        'ls --all src',
+        'tail --lines=3 src/a.cpp',
+        'du --summarize src',
         'stat src/a.cpp',
         'du -sh src',
         'basename src/a.cpp',
@@ -118,6 +123,12 @@ try:
         'du --files0-from=src/list',
         'wc --files0-from=src/list',
         'find --files0-from=src/list',
+        # any prefix of a long option sets it
+        'sort --outp=out src/a.cpp', 'sort --o out src/a.cpp', 'sort --comp=sh src/a.cpp',
+        'sort --files=src/list', 'wc --files0-f=src/list', 'du --files0-f=src/list',
+        'file --files-f=src/list', 'file --comp -m src/a.cpp', 'file --no-sand src/a.cpp',
+        'tail --fol src/a.cpp', 'tree -R -L 1 src', 'ls --dereference-c src',
+        'du --dereference-a src', 'du -D src', 'stat --deref src',
         'diff src/a.cpp /etc/passwd',
         'realpath ../outside',
         'xargs cat',
@@ -181,7 +192,8 @@ try:
     for cmd, want in [('grep -RIn x src', ['grep', '-rIn', 'x', 'src']),
                       ('grep -nR -e R src', ['grep', '-nr', '-e', 'R', 'src']),
                       ('grep -A2R x src', ['grep', '-A2R', 'x', 'src']),
-                      ('grep --dereference-recursive x src', ['grep', '-r', 'x', 'src'])]:
+                      ('grep --dereference-recursive x src', ['grep', '-r', 'x', 'src']),
+                      ('grep --deref x src', ['grep', '-r', 'x', 'src'])]:
         stages, reason = det.validate_command(cmd, repo)
         check(f'grep -R becomes -r: {cmd} -> {stages}', stages == [want])
     for cmd in ['rg --glob=src/*.cpp memcpy src', 'grep -rn "a/b" src', 'rg -n -- -x src',

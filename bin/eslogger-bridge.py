@@ -57,8 +57,8 @@ def coerce_ms_iso(s):
 
 # --- Secret redaction ---
 _SECRET_PATTERNS = [
-    re.compile(r'ghs_[A-Za-z0-9]{30,}'),
-    re.compile(r'ghp_[A-Za-z0-9]{30,}'),
+    re.compile(r'ghs_[A-Za-z0-9_.-]{30,}'),
+    re.compile(r'ghp_[A-Za-z0-9_.-]{30,}'),
     re.compile(r'github_pat_[A-Za-z0-9_]{80,}'),
     re.compile(r'sk-ant-[A-Za-z0-9_-]{20,}'),
     re.compile(r'ANTHROPIC_API_KEY=[^\s]+'),

@@ -141,8 +141,9 @@ FOLLOW_OPTIONS = {
     'grep': (set(), 'SO', set('ABCDdefm')),
     'find': ({'-L', '-H', '-follow'}, '', set()),
     'tree': (set(), 'l', set('HLPITXo')),
-    'ls':   (set(), 'LH', set()),
-    'du':   ({'--dereference', '--dereference-args'}, 'LH', set('Bdt')),
+    'ls':   ({'--dereference', '--dereference-command-line',
+              '--dereference-command-line-symlink-to-dir'}, 'LH', set()),
+    'du':   ({'--dereference', '--dereference-args'}, 'LHD', set('BdtX')),
     'stat': ({'--dereference'}, 'L', set('cft')),
     'file': ({'--dereference'}, 'L', set('eFfmMP')),
     'diff': (set(), '', set()),
@@ -416,13 +417,21 @@ def _option_path_violation(tok, repo_root):
     return None
 
 
+def _is_long(tok, *names):
+    """True if tok sets one of the long options names. The programs accept
+    any unambiguous prefix of a long option, so a prefix counts."""
+    opt = tok.split('=', 1)[0]
+    return len(opt) > 2 and opt.startswith('--') and \
+        any(name.startswith(opt) for name in names)
+
+
 def _normalize_grep(argv):
     """grep -R is the model's habit (a third of its commands). It becomes
     -r, which follows no symlinks met while recursing."""
     vals = set('ABCDdefm')
     out = [argv[0]]
     for tok in argv[1:]:
-        if tok == '--dereference-recursive':
+        if _is_long(tok, '--dereference-recursive'):
             tok = '-r'
         elif tok.startswith('-') and not tok.startswith('--') and 'R' in tok:
             chars = []
@@ -439,7 +448,7 @@ def _normalize_grep(argv):
 def _follow_violation(verb, args):
     longs, shorts, vals = FOLLOW_OPTIONS.get(verb, (set(), '', set()))
     for tok in args:
-        if tok.split('=', 1)[0] in longs:
+        if tok in longs or _is_long(tok, *longs):
             return f'{verb} {tok} follows symlinks and is not permitted'
         if any(_short_cluster_has(tok, f, vals) for f in shorts):
             return f'{verb} {tok} follows symlinks and is not permitted'
@@ -464,33 +473,31 @@ def _verb_arg_violation(verb, args):
     Returns a rejection reason, or None."""
     if verb in ('find', 'du', 'sort', 'wc'):
         for tok in args:
-            if tok in ('-files0-from', '--files0-from') or \
-                    tok.startswith(('-files0-from=', '--files0-from=')):
+            if tok.split('=', 1)[0] == '-files0-from' or _is_long(tok, '--files0-from'):
                 return f'{verb} {tok} reads a repo-controlled path list'
     if verb == 'tree':
         tree_vals = set('HLPITXo')
         for tok in args:
-            if tok == '-o' or tok.startswith('--output=') or \
-                    _short_cluster_has(tok, 'o', tree_vals):
+            if _is_long(tok, '--output') or \
+                    any(_short_cluster_has(tok, f, tree_vals) for f in 'oR'):
                 return f'tree {tok} writes an output file'
-            if tok in ('--fromfile', '--fromtabfile'):
+            if _is_long(tok, '--fromfile', '--fromtabfile'):
                 return f'tree {tok} reads a repo-controlled path list'
     elif verb == 'file':
         file_vals = set('eFfmMP')
         for tok in args:
-            if tok == '--compile' or _short_cluster_has(tok, 'C', file_vals):
+            if _is_long(tok, '--compile') or _short_cluster_has(tok, 'C', file_vals):
                 return 'file --compile writes a magic database'
-            if tok in ('--uncompress', '--uncompress-noreport', '--no-sandbox') or \
+            if _is_long(tok, '--uncompress', '--uncompress-noreport', '--no-sandbox') or \
                     any(_short_cluster_has(tok, f, file_vals) for f in 'zZS'):
                 return f'file {tok} runs decompressors or drops its sandbox'
-            if tok in ('-f', '--files-from') or tok.startswith('--files-from=') or \
+            if _is_long(tok, '--files-from') or \
                     _short_cluster_has(tok, 'f', file_vals):
                 return f'file {tok} reads a repo-controlled path list'
     elif verb == 'rg':
         rg_vals = set('ABCEFefgjmMrtT')
         for tok in args:
-            if tok in ('--pre', '--hostname-bin', '--search-zip') or \
-                    tok.startswith(('--pre=', '--hostname-bin=')) or \
+            if _is_long(tok, '--pre', '--hostname-bin', '--search-zip') or \
                     _short_cluster_has(tok, 'z', rg_vals):
                 return f'rg {tok} runs another program and is not permitted'
     elif verb == 'sed':
@@ -514,9 +521,7 @@ def _verb_arg_violation(verb, args):
     elif verb == 'sort':
         sort_vals = set('kSTto')
         for tok in args:
-            if tok in ('-o', '--output') or \
-                    tok.startswith(('--output=', '--compress-program',
-                                    '--files0-from')) or \
+            if _is_long(tok, '--output', '--compress-program') or \
                     _short_cluster_has(tok, 'o', sort_vals):
                 return f'sort {tok} is not permitted (writes or runs a helper)'
     elif verb == 'uniq':
@@ -553,7 +558,7 @@ def _validate_stage(argv, repo_root):
     for tok in argv[1:]:
         if verb == 'find' and tok in FIND_DANGEROUS:
             return None, f'find primary {tok} is not permitted'
-        if tok in bad_args:
+        if tok in bad_args or _is_long(tok, *(a for a in bad_args if a.startswith('--'))):
             return None, f'{verb} {tok} is not permitted'
         if tok in SHELL_OPERATORS or tok.startswith(('>', '<')):
             return None, f'shell operator {tok!r} not permitted (no shell)'

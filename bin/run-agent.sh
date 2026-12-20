@@ -3402,12 +3402,12 @@ git branch | grep -v '^\*' | grep -v main | xargs git branch -D 2>/dev/null || t
 git clean -fd 2>/dev/null
 
 # Scrub tokens from Claude Code session logs (all files, all token types)
-find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while read f; do
+find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while IFS= read -r f; do
     sed "${SED_IN_PLACE[@]}" \
-        -e "s/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g" \
-        -e "s/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g" \
+        -e "s/ghs_[A-Za-z0-9_.-]\{30,\}/ghs_***/g" \
+        -e "s/ghp_[A-Za-z0-9_.-]\{30,\}/ghp_***/g" \
         -e "s/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g" \
-        -e "s/sk-ant-[A-Za-z0-9-]\{20,\}/sk-ant-***/g" \
+        -e "s/sk-ant-[A-Za-z0-9_-]\{20,\}/sk-ant-***/g" \
         -e "s/\(GALILEO_API_KEY[\"'= :]*\)[A-Za-z0-9_-]\{20,\}/\1***/g" \
         -e "s/\(SPLUNK_AO_O11Y[A-Z_]*TOKEN[\"'= :]*\)[A-Za-z0-9_-]\{16,\}/\1***/g" \
         "$f" 2>/dev/null

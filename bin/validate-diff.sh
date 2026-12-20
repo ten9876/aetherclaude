@@ -123,8 +123,9 @@ done
 CREDENTIAL_PATTERNS=(
     'ghp_[A-Za-z0-9]{36}'
     'ghs_[A-Za-z0-9]{36}'
+    'ghs_[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]{10}'
     'github_pat_[A-Za-z0-9_]{80,}'
-    'sk-ant-[A-Za-z0-9-]{40,}'
+    'sk-ant-[A-Za-z0-9_-]{40,}'
     'AKIA[A-Z0-9]{16}'
     '-----BEGIN.*PRIVATE KEY-----'
 )

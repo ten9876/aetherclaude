@@ -296,10 +296,10 @@ while IFS= read -r issue; do
     # containing a token, it lands in the log. Same patterns as the
     # orchestrator's end-of-run sweep.
     sed "${SED_IN_PLACE[@]}" \
-        -e 's/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g' \
-        -e 's/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g' \
+        -e 's/ghs_[A-Za-z0-9_.-]\{30,\}/ghs_***/g' \
+        -e 's/ghp_[A-Za-z0-9_.-]\{30,\}/ghp_***/g' \
         -e 's/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g' \
-        -e 's/sk-ant-[A-Za-z0-9-]\{20,\}/sk-ant-***/g' \
+        -e 's/sk-ant-[A-Za-z0-9_-]\{20,\}/sk-ant-***/g' \
         -e "s/${WEBHOOK_SECRET:-NEVERMATCH}/WEBHOOK_SECRET_***/g" \
         "$triage_log" 2>/dev/null || true
 
@@ -310,12 +310,12 @@ done <<< "$candidates"
 # transcripts on the box, all token formats. Defense in depth — even if
 # Claude reads ~/.env or anything else with a secret, it won't persist.
 log "Scrubbing token patterns from Claude session logs..."
-find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while read -r f; do
+find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while IFS= read -r f; do
     sed "${SED_IN_PLACE[@]}" \
-        -e 's/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g' \
-        -e 's/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g' \
+        -e 's/ghs_[A-Za-z0-9_.-]\{30,\}/ghs_***/g' \
+        -e 's/ghp_[A-Za-z0-9_.-]\{30,\}/ghp_***/g' \
         -e 's/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g' \
-        -e 's/sk-ant-[A-Za-z0-9-]\{20,\}/sk-ant-***/g' \
+        -e 's/sk-ant-[A-Za-z0-9_-]\{20,\}/sk-ant-***/g' \
         -e "s/${WEBHOOK_SECRET:-NEVERMATCH}/WEBHOOK_SECRET_***/g" \
         "$f" 2>/dev/null
 done
