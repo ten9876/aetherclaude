@@ -137,7 +137,14 @@ class GH:
         self.last = 0.0
         self.calls = 0
 
+    def _release(self):
+        """Commit before waiting on the network: a write left open would
+        lock the dashboard out of storing webhooks for the whole wait."""
+        if self.db is not None:
+            self.db.commit()
+
     def _open(self, req, timeout=30):
+        self._release()
         wait = self.min_gap - (time.time() - self.last)
         if wait > 0:
             time.sleep(wait)
@@ -201,6 +208,7 @@ class GH:
                 return None
         url = f'https://api.github.com/repos/{REPO}/actions/jobs/{job_id}/logs'
         op = urllib.request.build_opener(urllib.request.ProxyHandler(self.proxy.proxies), NoRedirect())
+        self._release()
         wait = self.min_gap - (time.time() - self.last)
         if wait > 0:
             time.sleep(wait)   # the same throttle as every other API call
@@ -642,10 +650,10 @@ def collect_open_collective(db, proxy_handler=None):
                        (t['id'], t['createdAt'], t['amount']['valueInCents'], t['amount']['currency'], a.get('slug'),
                         a.get('name'), a.get('type'), a.get('imageUrl'), int(bool(t.get('isRefunded'))), json.dumps(t)))
             n += 1
+        db.commit()   # not held open while the next page is fetched
         offset += len(tx['nodes'])
         if not tx['nodes'] or offset >= tx['totalCount']:
             break
-    db.commit()
     return n
 
 
@@ -796,11 +804,13 @@ def collect(gh, db, since):
                            '{closingIssuesReferences(first:20){nodes{number}}}}}', {'o': OWNER, 'r': NAME, 'n': n})
             closes = [x['number'] for x in d['repository']['pullRequest']['closingIssuesReferences']['nodes']]
             tests = int(any(f['filename'].startswith('tests/') for f in gh.pages(f'repos/{REPO}/pulls/{n}/files?per_page=100')))
+        # Reviews first: every API call commits, and a PR whose details are
+        # stored may not be fetched again after an interrupted run.
+        collect_reviews(gh, db, n)
         db.execute('UPDATE items SET merged_at=?, merged_by=?, head_sha=?, merge_sha=?, closes=?, touches_tests=?,'
                    ' base=? WHERE type="pr" AND number=?',
                    (p.get('merged_at'), (p.get('merged_by') or {}).get('login'), p['head']['sha'],
                     p.get('merge_commit_sha'), json.dumps(closes), tests, (p.get('base') or {}).get('ref'), n))
-        collect_reviews(gh, db, n)
         db.execute('UPDATE items SET detail_at=? WHERE type="pr" AND number=?', (run_start, n))
         if i % 25 == 24:
             db.commit()   # resumable: a restart skips PRs already done
@@ -1026,18 +1036,20 @@ def collect(gh, db, since):
             continue
         prl, _ = gh.get(f'repos/{REPO}/commits/{sha}/pulls')
         num = next((p['number'] for p in prl if p.get('merged_at')), None)
-        db.execute('INSERT OR REPLACE INTO state VALUES(?,?)', ('pr_of:' + sha, str(num or '')))
+        # The commit counts as looked up only once its PR is stored, and the PR
+        # only once its reviews are: an interrupted run repeats what is missing.
         if num and not db.execute('SELECT merged_by FROM items WHERE type="pr" AND number=?', (num,)).fetchone():
             p, _ = gh.get(f'repos/{REPO}/pulls/{num}')
+            collect_reviews(gh, db, num)
             note_person(db, p.get('user'))
             db.execute('INSERT INTO items(type,number,author,created_at,closed_at,labels,title,merged_at,'
-                       'merged_by,head_sha,merge_sha) VALUES("pr",?,?,?,?,?,?,?,?,?,?) ON CONFLICT(type,number) DO UPDATE SET'
+                       'merged_by,head_sha,merge_sha,reviews_v) VALUES("pr",?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(type,number) DO UPDATE SET'
                        ' merged_at=excluded.merged_at, merged_by=excluded.merged_by, head_sha=excluded.head_sha,'
                        ' merge_sha=excluded.merge_sha',
                        (num, p['user']['login'], p['created_at'], p.get('closed_at'), '[]', p['title'][:200],
                         p.get('merged_at'), (p.get('merged_by') or {}).get('login'), p['head']['sha'],
-                        p.get('merge_commit_sha')))
-            collect_reviews(gh, db, num)
+                        p.get('merge_commit_sha'), REVIEWS_V))
+        db.execute('INSERT OR REPLACE INTO state VALUES(?,?)', ('pr_of:' + sha, str(num or '')))
 
     print(f'  step: commits between runs ({gh.calls} calls)', file=sys.stderr, flush=True)
     collect_spans(gh, db)
@@ -1057,6 +1069,7 @@ def collect(gh, db, since):
             if row:
                 db.execute('INSERT OR REPLACE INTO first_merges VALUES(?,?,?)', (login, row[0], row[1]))
             continue
+        db.commit()
         time.sleep(2.1)   # search API: 30 requests a minute
         body, _ = gh.get('search/issues?q=' + q(f'repo:{REPO} type:pr is:merged author:{login}') +
                          '&sort=created&order=asc&per_page=1')
