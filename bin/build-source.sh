@@ -8,6 +8,8 @@ recipe() { sha256sum < "$(dirname "$0")/debug-build.sh" | cut -d' ' -f1; }
 case "$1" in
 fetch)
     M=/srv/aetherclaude/checks/main
+    # These files describe the build that is running; leave them alone until it ends.
+    if [ "$(systemctl show ac-build.service -p ActiveState --value)" = activating ]; then echo "a build is running"; exit 0; fi
     export HOME="$M" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1
     # Only main's current files are needed, not its history.
     [ -d "$M/mirror.git" ] || git init -q --bare "$M/mirror.git"
@@ -25,6 +27,12 @@ fetch)
 publish)
     # Runs in ac-build.service's sandbox.
     sha=$(cat /srv/main/new.sha)
-    jq --arg s "$sha" --arg r "$(cat /srv/main/new.recipe)" '.source = $s | .recipe = $r' /srv/out/result.json > /srv/base/result.json.new
+    # Some tests fail on main only now and then. Every failure of the last ten
+    # builds counts as main's own.
+    [ -s /srv/base/result.json ] || echo '{}' > /srv/base/result.json
+    jq --arg s "$sha" --arg r "$(cat /srv/main/new.recipe)" --slurpfile old /srv/base/result.json '
+        .source = $s | .recipe = $r
+        | .history = ([.failing] + ($old[0].history // [$old[0].failing // []]))[:10]
+        | .failing = (.history | add | unique)' /srv/out/result.json > /srv/base/result.json.new
     mv /srv/base/result.json.new /srv/base/result.json ;;
 esac

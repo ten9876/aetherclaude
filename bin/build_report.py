@@ -106,7 +106,7 @@ def summarise(name, stage, text=''):
     real = {n for n in bad if n in old or second.get(n, ('fail',))[0] == 'fail'}
     result.update(tests=len(first), known=sorted(real & old), flaky=sorted(bad - real))
     if name == 'main':
-        return {**result, 'state': 'passed', 'failing': sorted(real), 'warnings': seen}
+        return {**result, 'state': 'passed', 'failing': sorted(bad), 'warnings': seen}
     for test in sorted(real - old)[:MAX_TESTS]:
         output = located(second.get(test, first[test])[1])
         output = re.sub(r'(?m)^(?:Shadow|(?:=>|  )0x[0-9a-f]+:).*\n', '', output)
@@ -120,8 +120,8 @@ def summarise(name, stage, text=''):
 
 def main(name, stage, text=''):
     if stage == 'retry':
-        bad = failing(tests(OUT / 'tests.xml')) - set(() if name == 'main' else base().get('failing', []))
-        if bad:
+        bad = failing(tests(OUT / 'tests.xml')) - set(base().get('failing', []))
+        if bad and name != 'main':
             print('^(' + '|'.join(re.escape(n) for n in sorted(bad)) + ')$')
         return
     result = summarise(name, stage, text)

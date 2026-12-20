@@ -64,9 +64,9 @@ run_tests() { timeout 60m ctest --test-dir out --no-tests=error --timeout 1200 -
     --test-output-size-failed 60000 --test-output-truncation middle "$@" 9>&-; }
 run_tests -j "$JOBS" --output-junit /srv/out/tests.xml >/srv/out/tests.log 2>&1
 say "$NAME: tested"
-# A test that fails beside eleven others gets one run on its own.
+# A new failure counts if the test also fails three times on its own.
 again="$(report "$NAME" retry)"
-[ -n "$again" ] && run_tests -R "$again" --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
+[ -n "$again" ] && run_tests -R "$again" --repeat until-pass:3 --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
 if [ "$NAME" = main ]; then
     cp out/Testing/Temporary/CTestCostData.txt /srv/base/costs
     ccache --trim-dir /srv/base/shared --trim-max-size 40G >/dev/null

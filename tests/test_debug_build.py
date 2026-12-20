@@ -67,6 +67,8 @@ class Report(unittest.TestCase):
         self.write('tests.xml', junit(a='x', b=''))
         r = report.summarise('main', 'tests')
         self.assertEqual((r['state'], r['failing']), ('passed', ['a']))
+        self.write('again.xml', junit(a=''))
+        self.assertEqual(report.summarise('main', 'tests')['failing'], ['a'])
 
     def test_no_test_results_is_not_a_pass(self):
         self.assertEqual(report.summarise('pr-1', 'tests')['state'], 'error')
@@ -288,17 +290,35 @@ class Source(unittest.TestCase):
                 text = text.replace(old, str(new))
             (tmp / 'bin/build-source.sh').write_text(text)
             (tmp / 'bin/debug-build.sh').write_text('one')
-            step = lambda what: run('bash', str(tmp / 'bin/build-source.sh'), what)
+            (tmp / 'tools').mkdir()
+            (tmp / 'tools/systemctl').write_text(f'#!/bin/sh\ncat {tmp}/active\n')
+            (tmp / 'tools/systemctl').chmod(0o755)
+            (tmp / 'active').write_text('inactive')
+            env = {**os.environ, 'PATH': f"{tmp / 'tools'}:{os.environ['PATH']}"}
+            step = lambda what: run('bash', str(tmp / 'bin/build-source.sh'), what, env=env)
             step('fetch')
             self.assertTrue((tmp / 'main/new.tar').is_file())
-            (tmp / 'out/result.json').write_text('{"state": "passed"}')
+            (tmp / 'out/result.json').write_text('{"state": "passed", "failing": ["a"]}')
             step('publish')
             with mock.patch.object(check, 'BIN', tmp / 'bin'):
                 self.assertEqual(json.loads((tmp / 'base/result.json').read_text()),
-                                 {'state': 'passed', 'source': git('rev-parse', 'HEAD').strip(), 'recipe': check.recipe()})
+                                 {'state': 'passed', 'source': git('rev-parse', 'HEAD').strip(), 'recipe': check.recipe(),
+                                  'failing': ['a'], 'history': [['a'], []]})
+            (tmp / 'out/result.json').write_text('{"state": "passed", "failing": ["b"]}')
+            step('publish')
+            self.assertEqual(json.loads((tmp / 'base/result.json').read_text())['failing'], ['a', 'b'])
+            for _ in range(9):
+                step('publish')
+            published = json.loads((tmp / 'base/result.json').read_text())
+            self.assertEqual((published['failing'], len(published['history'])), (['b'], 10))
             step('fetch')
             self.assertFalse((tmp / 'main/new.tar').exists())
             (tmp / 'bin/debug-build.sh').write_text('two')
+            (tmp / 'active').write_text('activating')
+            before = (tmp / 'main/new.recipe').read_text()
+            step('fetch')
+            self.assertEqual((tmp / 'main/new.recipe').read_text(), before)
+            (tmp / 'active').write_text('inactive')
             step('fetch')
             self.assertTrue((tmp / 'main/new.tar').is_file())
 
