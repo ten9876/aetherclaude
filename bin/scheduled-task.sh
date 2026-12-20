@@ -9,7 +9,6 @@ case "${1:-}" in
     eval) exec "$AC_BIN/run-eval.sh" ;;
     vt-scan) exec "$AC_BIN/run-vt-scan.sh" ;;
     batch-triage) exec "$AC_BIN/batch-triage.sh" ;;
-    # Detector only: the fuzz step needs the Validator's toolchain.
-    antares-sweep) ANTARES_SWEEP_VALIDATE=0 exec "$AC_BIN/antares-sweep.sh" ;;
+    antares-sweep) exec "$AC_BIN/antares-sweep.sh" ;;
     *) echo 'Unknown job' >&2; exit 2 ;;
 esac
