@@ -1248,9 +1248,13 @@ skill_check_bug_reports() {
         body=$(echo "$item" | jq -r '.body // ""')
         author=$(echo "$item" | jq -r '.user.login')
 
-        # Skip if already commented
+        # Skip if already commented, or if GitHub's answer can't tell (-1)
         has_bot_comment=$(github_api GET "/repos/${REPO}/issues/${number}/comments?per_page=30" "$token" | \
-            jq '[.[] | select(.user.login == "aethersdr-agent[bot]")] | length')
+            jq 'if type=="array" then [.[] | select(.user.login == "aethersdr-agent[bot]")] | length else -1 end')
+        if [ "${has_bot_comment:--1}" -lt 0 ]; then
+            log "Issue #${number}: comments could not be read, skipping this run"
+            continue
+        fi
         if [ "$has_bot_comment" -gt 0 ]; then
             continue
         fi
@@ -1643,10 +1647,15 @@ skill_review_prs() {
         [ "$pr_author" = "AetherClaude" ] && continue
         [ "$pr_draft" = "true" ] && continue
 
-        # Skip if already reviewed
+        # Skip if already reviewed, or if GitHub's answer can't tell (-1):
+        # reviewing on a guess could post a second review.
         local has_review
         has_review=$(github_api GET "/repos/${REPO}/pulls/${pr_number}/reviews" "$token" | \
-            jq '[.[] | select(.user.login == "aethersdr-agent[bot]")] | length')
+            jq 'if type=="array" then [.[] | select(.user.login == "aethersdr-agent[bot]")] | length else -1 end')
+        if [ "${has_review:--1}" -lt 0 ]; then
+            log "PR #${pr_number}: reviews could not be read, skipping this run"
+            continue
+        fi
         [ "$has_review" -gt 0 ] && continue
 
         # Skip if CI hasn't completed — review after CI so CI explainer can run on failures
