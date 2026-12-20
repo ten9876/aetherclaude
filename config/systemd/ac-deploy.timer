@@ -1,0 +1,9 @@
+[Unit]
+Description=Check main for a new commit
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

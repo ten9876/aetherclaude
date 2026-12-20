@@ -4178,6 +4178,48 @@ def codegraph_watch():
             _log_exc('codegraph_watch', _e, every=600)
         time.sleep(CODEGRAPH_CHECK_SECS)
 
+# ── Deploy watch (Linux) ────────────────────────────────────────────────
+# bin/ac-deploy.py checks main every two minutes and records the outcome. A
+# failed deploy, or a check that has not run for DEPLOY_MAX_AGE, raises a
+# critical alert. Hosts without that job have no status file and no alert.
+DEPLOY_STATUS = '/srv/aetherclaude/deploy/status.json'
+DEPLOY_CHECK_SECS = 60
+DEPLOY_MAX_AGE = 2.5 * 3600
+DEPLOY_REALERT_SECS = 12 * 3600
+
+def _deploy_problem(status, now):
+    """(kind, reason) when the deploy job needs attention, else None."""
+    if not status:
+        return None
+    if status.get('state') == 'failed':
+        return (f"failed {status.get('failed')}", f"{str(status.get('failed'))[:8]} was not deployed, still on "
+                f"{str(status.get('live'))[:8]}: {str(status.get('reason'))[:300]}")
+    age = now - (status.get('checked_at') or 0)
+    if age > DEPLOY_MAX_AGE:
+        return ('stale', f'main was last checked {age / 3600:.0f} h ago')
+    return None
+
+def deploy_watch():
+    alerted = {'kind': None, 'at': 0.0}
+    while True:
+        try:
+            status = {}
+            if os.path.exists(DEPLOY_STATUS):
+                with open(DEPLOY_STATUS) as f:
+                    status = json.load(f)
+            now = time.time()
+            prob = _deploy_problem(status, now)
+            ring_stats['deploy'] = {'status': 'failing' if prob else 'ok', 'reason': prob[1] if prob else None,
+                                    'live': str(status.get('live') or '')[:12], 'checked_at': now_utc_iso()}
+            if prob and (prob[0] != alerted['kind'] or now - alerted['at'] > DEPLOY_REALERT_SECS):
+                stats['alerts'].append({'time': now_utc_iso(), 'severity': 'critical', 'msg': f'DEPLOY: {prob[1]}'})
+                alerted = {'kind': prob[0], 'at': now}
+            elif not prob:
+                alerted = {'kind': None, 'at': 0.0}
+        except Exception as _e:
+            _log_exc('deploy_watch', _e, every=600)
+        time.sleep(DEPLOY_CHECK_SECS)
+
 def _origin_errors(lines):
     return sum(1 for l in lines if _ORIGIN_ERROR in l and _ORIGIN_SELF in l)
 
@@ -14593,6 +14635,7 @@ def main():
     threading.Thread(target=eslogger_watch,daemon=True).start()
     threading.Thread(target=codegraph_watch,daemon=True).start()
     threading.Thread(target=webhook_intake_watch,daemon=True).start()
+    threading.Thread(target=deploy_watch,daemon=True).start()
     threading.Thread(target=db_batch_writer,daemon=True).start()
     threading.Thread(target=db_pruner,daemon=True).start()
     threading.Thread(target=session_archiver,daemon=True).start()
