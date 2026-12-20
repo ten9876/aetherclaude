@@ -363,8 +363,8 @@ class Wiring(unittest.TestCase):
         made = (ROOT / 'config/host/aetherclaude.tmpfiles').read_text()
         self.assertEqual(re.findall(r'checks/lock/lane-(\d+) 0666', made), [str(n + 1) for n in range(lanes)])
         unit = (ROOT / 'config/systemd/ac-check@.service').read_text()
-        self.assertIn('BindPaths=/var/lib/ac-scratch/%i:/srv/build\n', unit)
-        self.assertIn('StateDirectory=ac-check/%i ac-scratch/%i\n', unit)
+        self.assertIn('BindPaths=/var/lib/ac-scratch/%i:/srv/build /var/lib/ac-cache/%i:/srv/cache\n', unit)
+        self.assertIn('StateDirectory=ac-check/%i ac-scratch/%i ac-cache/%i\n', unit)
         take = script[script.index('take_lane() {'):script.index('\n}\n', script.index('take_lane() {')) + 3]
         with tempfile.TemporaryDirectory() as d:
             take = take.replace('/srv/lock', d)

@@ -130,7 +130,8 @@ UndefinedBehaviorSanitizer, uses Ninja and ccache, and runs the whole test suite
 - **The agent's fixes**: Claude gets up to two rounds to repair a failure. A fix
   that still fails is not pushed, and the issue gets the report.
 - **Sandbox** (`ac-check@.service`): a separate account without a network. It
-  reads `main`'s compiler cache and cannot change it.
+  reads `main`'s compiler cache and cannot change it. Each PR also keeps a cache of
+  its own, so a new push recompiles only what it affects.
 - **Who broke `main`** (`bin/break_finder.py`): pushes close together can share
   one Full Suite run. The commits in between are then built here, and the
   leaderboard charges a PR only if the failure is absent just before its commit

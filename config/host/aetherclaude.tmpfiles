@@ -4,6 +4,8 @@ d /run/aetherclaude 0750 aetherclaude aetherclaude -
 e /var/lib/ac-check - - - 14d
 # Build folders empty themselves; this removes what a killed build left.
 e /var/lib/ac-scratch - - - 1d
+# Each PR's own compiler cache.
+e /var/lib/ac-cache - - - 7d
 # Debug builds: requests from the agent, main's cache and results, finished results.
 d /srv/aetherclaude/checks 0755 root root -
 d /srv/aetherclaude/checks/in 0755 aetherclaude aetherclaude -

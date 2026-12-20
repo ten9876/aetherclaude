@@ -6,6 +6,7 @@
 #   /srv/build   scratch directory, emptied here
 #   /srv/base    main's compiler cache and test results
 #   /srv/out     receives result.json and the logs
+#   /srv/cache   a PR's or fix's own compiler cache, kept between its builds
 #   /srv/lock    one file per build that may run at the same time
 set -uo pipefail
 NAME="$1"
@@ -41,9 +42,10 @@ SAN="-fsanitize=address,undefined"
 export CFLAGS="$SAN -fno-sanitize-recover=undefined -fno-omit-frame-pointer -gz=zstd -O1"
 export CXXFLAGS="$CFLAGS -D_GLIBCXX_ASSERTIONS" LDFLAGS="$SAN"
 export TMPDIR=/srv/build/tmp HOME=/srv/build/home XDG_RUNTIME_DIR=/srv/build/run
-# Main fills the shared cache. Other builds only read it, and what they compile
-# goes away with the scratch directory.
+# Main fills the shared cache and other builds only read it. What a PR or fix
+# compiles is kept for its own next build, where no other change can reach it.
 export CCACHE_DIR=/srv/build/ccache CCACHE_MAXSIZE=40G
+case "$NAME" in pr-*|issue-*) export CCACHE_DIR=/srv/cache CCACHE_MAXSIZE=8G ;; esac
 if [ "$NAME" = main ]; then
     export CCACHE_REMOTE_STORAGE="file:/srv/base/shared" CCACHE_REMOTE_ONLY=1
 else
