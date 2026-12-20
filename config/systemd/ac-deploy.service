@@ -1,0 +1,12 @@
+[Unit]
+Description=Deploy the newest signed commit on main
+RequiresMountsFor=/srv/aetherclaude
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/aetherclaude/production-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/ac-deploy.py
+TimeoutStartSec=2h
+PrivateTmp=yes

@@ -57,8 +57,8 @@ also tracks the agent's Max subscription.
 
 Before deploying, check the runner version and compare reviews of the same
 PR under both models for useful findings, irrelevant suggestions, tokens,
-and runtime. Pushes to `main` trigger the Mac Mini deploy workflow; a PR
-branch does not deploy the change.
+and runtime. Merging to `main` deploys the change to the Linux host; a PR
+branch does not.
 
 Run `python3 tests/test_review_model_and_pricing.py` for offline checks of
 model selection, tool arguments, per-token pricing, and transcript footers.
@@ -146,13 +146,31 @@ config/
   antares/       Antares-1B Ollama Modelfile + model-import doc
   pf/            firewall anchor
   cloudflared/   tunnel config (no credentials)
+  systemd/       Linux service definitions
 scripts/
-  deploy.sh      pull + restart on the Mac Mini
+  deploy.sh      pull + restart on a Mac host
 ```
 
 Copy `.env.example` to `~/.env` and fill in the two values to bootstrap.
 
 ## Deploying
+
+Changes reach `main` through pull requests. On the Linux host, `ac-deploy.timer`
+checks `main` every two minutes and runs the installed `bin/ac-deploy.py`. It
+applies a commit that is signed by an accepted key and descends from the live
+revision, after the tests pass in a sandbox without network access. If a health
+check that passed before the change fails after it, the previous version is put
+back and the dashboard raises an alert.
+
+```bash
+systemctl start ac-deploy          # check now
+journalctl -u ac-deploy            # what it did
+python3 -I /usr/local/lib/aetherclaude/ac-deploy.py --dry-run   # as root: plan only
+```
+
+New units are installed but not enabled.
+
+### On a Mac host
 
 ```bash
 git clone https://github.com/ten9876/aetherclaude.git ~/src/aetherclaude
@@ -164,8 +182,7 @@ The deploy script symlinks `bin/` scripts into `/Users/aetherclaude/bin/`,
 copies configs into their system locations, and restarts affected launchd
 services.
 
-Subsequent edits: commit to `main`, then on the Mac Mini run
-`~/src/aetherclaude/scripts/deploy.sh`.
+After later changes to `main`, run `~/src/aetherclaude/scripts/deploy.sh` again.
 
 **Standing up an independent instance against your own repo**? See [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
