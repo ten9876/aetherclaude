@@ -39,6 +39,12 @@ def unit_for(key):
         return 'ac-build.service'
     if re.fullmatch(r'global|(?:issue|pr|disc)-[1-9][0-9]{0,18}', key):
         return f'ac-run@{key}.service'
+    check = re.fullmatch(r'check-((?:issue|pr)-[1-9][0-9]{0,18})', key)
+    if check:
+        return f'ac-check@{check[1]}.service'
+    verify = re.fullmatch(r'verify-pr-([1-9][0-9]{0,18})', key)
+    if verify:
+        return f'ac-pr-check@{verify[1]}.service'
     raise ValueError('invalid job')
 
 

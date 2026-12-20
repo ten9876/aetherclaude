@@ -2,4 +2,6 @@
 u       aetherclaude  965  "AetherClaude agent"       /home/aetherclaude  /usr/bin/nologin
 u       ghrunner      966  "GitHub Actions runner"    /home/ghrunner      /usr/bin/nologin
 u       acbuild       -    "AetherSDR Ninja builder"  /srv/aetherclaude/build  /usr/bin/nologin
+g       acjobs        -    -
+u       accheck       -    "AetherSDR PR builder"  /  /usr/bin/nologin
 u       acgraph       -    "Code graph extractor"  /srv/aetherclaude/graph-source  /usr/bin/nologin

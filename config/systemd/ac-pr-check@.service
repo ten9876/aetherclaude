@@ -1,0 +1,25 @@
+[Unit]
+Description=Check AetherSDR PR %i with a debug build
+Requires=ac-firewall.service tinyproxy.service
+After=ac-firewall.service tinyproxy.service
+RequiresMountsFor=/srv/aetherclaude /home/aetherclaude
+ConditionPathExists=/etc/aetherclaude/production-enabled
+
+[Service]
+Type=exec
+User=aetherclaude
+Group=aetherclaude
+WorkingDirectory=/srv/aetherclaude/workspace/AetherSDR
+Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+ExecStart=/srv/aetherclaude/repo/.venv/bin/python3 /srv/aetherclaude/repo/bin/build_check.py pr %i
+RuntimeMaxSec=24h
+MemoryMax=2G
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/aetherclaude/logs /srv/aetherclaude/state /srv/aetherclaude/workspace /srv/aetherclaude/checks/in
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

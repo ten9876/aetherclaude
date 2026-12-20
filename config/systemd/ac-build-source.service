@@ -1,0 +1,17 @@
+[Unit]
+Description=Fetch AetherSDR main for the debug build
+RequiresMountsFor=/srv/aetherclaude
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=acbuild
+Group=acbuild
+ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/build-source.sh fetch
+TimeoutStartSec=15min
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/aetherclaude/checks/main
+NoNewPrivileges=yes

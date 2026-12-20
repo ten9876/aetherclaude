@@ -52,6 +52,7 @@ HOST_FILES = {
     'bin/ac-deploy.py': f'{LIB}/ac-deploy.py',
     'bin/cloudflared-watchdog.sh': f'{LIB}/cloudflared-watchdog.sh',
     'bin/dispatch.py': f'{LIB}/dispatch.py',
+    'bin/jobserver.py': f'{LIB}/jobserver.py',
     'bin/linux-bridge.py': f'{LIB}/linux-bridge.py',
     'bin/refresh-github-ranges.py': f'{LIB}/refresh-github-ranges.py',
     'bin/svc': f'{LIB}/svc',
@@ -59,7 +60,8 @@ HOST_FILES = {
 WATCHED = ['ac-dashboard.service', 'ac-dc-gateway.service', 'ac-dispatch.socket', 'ac-firewall.service',
            'ac-netlog.service', 'ac-otelcol.service', 'ac-proc-bridge.service', 'cloudflared.service',
            'ollama.service', 'tetragon.service', 'tinyproxy.service']
-RESTARTABLE = {'ac-dashboard.service', 'ac-dc-gateway.service', 'ac-dispatch.socket', 'ac-netlog.service',
+RESTARTABLE = {'ac-dashboard.service', 'ac-dc-gateway.service', 'ac-dispatch.socket', 'ac-jobserver.service',
+               'ac-netlog.service',
                'ac-otelcol.service', 'ac-proc-bridge.service'}
 IDLE_WAIT = 20 * 60
 
@@ -179,6 +181,8 @@ def plan_actions(tree, tree_changed, host_changed):
         restart.add('tetragon.service')
     if '/etc/systemd/system/ollama.service.d/aetherclaude.conf' in host:
         restart.add('ollama.service')
+    if f'{LIB}/jobserver.py' in host:
+        restart.add('ac-jobserver.service')
     if f'{LIB}/linux-bridge.py' in host:
         restart |= {'ac-proc-bridge.service', 'ac-netlog.service'}
     if any(c in dashboard_files(tree) or c.startswith('config/host/') for c in tree_changed):

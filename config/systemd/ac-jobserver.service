@@ -1,0 +1,20 @@
+[Unit]
+Description=Build job slots shared by every Ninja and make build
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/jobserver.py /run/ac-jobserver/fifo 12
+Group=acjobs
+RuntimeDirectory=ac-jobserver
+Restart=always
+RestartSec=2
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

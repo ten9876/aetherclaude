@@ -1,0 +1,9 @@
+[Unit]
+Description=Debug build of AetherSDR main after it changes
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target

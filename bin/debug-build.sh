@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build AetherSDR with debug and sanitizer flags and run every test. Started by
+# ac-build.service (main, NAME=main) and ac-check@.service (a PR or an agent's
+# fix); the units decide what it can reach. Source arrives as a tar on stdin.
+#
+#   /srv/build   scratch directory, emptied here
+#   /srv/base    main's compiler cache and test results
+#   /srv/out     receives result.json and the logs
+#   /srv/lock    one build runs at a time
+set -uo pipefail
+NAME="$1"
+BIN="$(cd "$(dirname "$0")" && pwd)"
+JOBS=12
+report() { python3 -I "$BIN/build_report.py" "$@"; }
+say() { echo "[$(date +%T)] $*"; }
+
+exec 9>/srv/lock/build
+flock 9   # what runs from the source gets 9>&-, so it cannot give the lock away
+empty() { find "$1" -mindepth 1 -delete; }
+empty /srv/build; empty /srv/out
+trap 'empty /srv/build' EXIT
+say "$NAME: building"
+cd /srv/build && mkdir -p src tmp home run && chmod 700 run || exit 1
+tar -x --no-same-owner -C src || { report "$NAME" error "The source could not be unpacked."; exit 1; }
+
+# Debug keeps Qt's and the C library's assertions. The sanitizer flags match
+# AetherSDR's own ASan + UBSan lane, so undefined behaviour fails the test.
+SAN="-fsanitize=address,undefined"
+export CFLAGS="$SAN -fno-sanitize-recover=undefined -fno-omit-frame-pointer -gz=zstd"
+export CXXFLAGS="$CFLAGS -D_GLIBCXX_ASSERTIONS" LDFLAGS="$SAN"
+export TMPDIR=/srv/build/tmp HOME=/srv/build/home XDG_RUNTIME_DIR=/srv/build/run
+# Main fills the shared cache. Other builds only read it, and what they compile
+# goes away with the scratch directory.
+export CCACHE_DIR=/srv/build/ccache CCACHE_MAXSIZE=40G
+if [ "$NAME" = main ]; then
+    export CCACHE_REMOTE_STORAGE="file:/srv/base/shared" CCACHE_REMOTE_ONLY=1
+else
+    export CCACHE_REMOTE_STORAGE="file:/srv/base/shared|read-only"
+fi
+ccache --zero-stats >/dev/null
+
+# cmake reads CMAKE_GENERATOR; the launchers must be arguments for the vendored
+# sub-builds to see them too.
+timeout 15m cmake -S src -B out -G Ninja -DCMAKE_BUILD_TYPE=Debug -DAETHER_SHARED_CORE=ON \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache >/srv/out/configure.log 2>&1 9>&- \
+    || { report "$NAME" configure; exit 1; }
+say "$NAME: configured"
+# Ninja takes its job slots from the host's jobserver.
+POOL=/run/ac-jobserver/fifo
+if [ -p "$POOL" ]; then export MAKEFLAGS="-j --jobserver-auth=fifo:$POOL"; JOBARG=(); else JOBARG=(-j "$JOBS"); fi
+timeout 90m cmake --build out -- "${JOBARG[@]}" -k 50 >/srv/out/build.log 2>&1 9>&- || { report "$NAME" build; exit 1; }
+say "$NAME: compiled; $(ccache --print-stats | awk '/^(direct|preprocessed)_cache_hit|^remote_storage_hit|^cache_miss/{printf "%s=%s ", $1, $2}')"
+
+export QT_QPA_PLATFORM=offscreen QT_NO_GLIB=1
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:strict_string_checks=1:detect_stack_use_after_return=1:print_summary=1
+export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:print_summary=1 LSAN_OPTIONS=print_suppressions=0
+# Known run times let ctest start the longest tests first.
+mkdir -p out/Testing/Temporary
+[ -f /srv/base/costs ] && cp /srv/base/costs out/Testing/Temporary/CTestCostData.txt
+unset MAKEFLAGS
+run_tests() { timeout 60m ctest --test-dir out --no-tests=error --timeout 1200 --output-on-failure \
+    --test-output-size-failed 60000 --test-output-truncation middle "$@" 9>&-; }
+run_tests -j "$JOBS" --output-junit /srv/out/tests.xml >/srv/out/tests.log 2>&1
+say "$NAME: tested"
+# A test that fails beside eleven others gets one run on its own.
+again="$(report "$NAME" retry)"
+[ -n "$again" ] && run_tests -R "$again" --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
+if [ "$NAME" = main ]; then
+    cp out/Testing/Temporary/CTestCostData.txt /srv/base/costs
+    ccache --trim-dir /srv/base/shared --trim-max-size 40G >/dev/null
+fi
+report "$NAME" tests

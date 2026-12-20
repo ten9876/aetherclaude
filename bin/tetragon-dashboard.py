@@ -14496,6 +14496,13 @@ a{{color:#0a6aba}}
             # Releases: only react when a release is actually published.
             if event_type == 'release' and action != 'published':
                 self.send_response(200); self.end_headers(); self.wfile.write(b'Skipped (action)'); return
+            # Each new PR head gets a debug build beside its CI run. Asking for one
+            # that is already under way changes nothing.
+            if LINUX and event_type == 'pull_request' and action != 'closed' and lock_key.startswith('pr-'):
+                try:
+                    from ac_request import request_job
+                    request_job(f'verify-{lock_key}')
+                except Exception as _e: _log_exc('webhook.debug_build', _e)
             # Debounce — per lock_key so issue-X webhooks don't debounce
             # pr-Y or disc-Z. 60s window per key.
             now = time.time()
