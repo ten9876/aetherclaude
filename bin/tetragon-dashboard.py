@@ -4758,11 +4758,11 @@ def _scan_rings_once(ring_stats):
     except: pass
 
     # Ring 6: CodeGuard. Gate runs and blocks come from
-    # validation.log (only the Validation Gate writes there);
-    # finding counts come from codeguard_findings, the one table
-    # both scan paths write — the gate (source='agent') and PR
-    # review (source='pr'). PR scans never touch validation.log,
-    # so counting findings from the log misses all of them.
+    # validation.log; finding counts come from codeguard_findings,
+    # the one table both scan paths write — the gate
+    # (source='agent') and PR review (source='pr'). PR reviews log
+    # one "CodeGuard PR #N" line per scan there for the Agent Walk,
+    # which neither count below matches.
     #
     # r6_findings is the total the scanner tile reports: the last
     # RESULT_RETENTION_DAYS days (older rows are pruned).
@@ -5441,15 +5441,25 @@ def scan_tokens():
         except Exception as _e: _log_exc('scan_tokens', _e)
         time.sleep(TOKEN_REFRESH_SECS)
 
+def _open_follow(path, poll=5):
+    """Open a log to follow once it exists; returns (file, inode). Lines already
+    there at startup were handled before; a file that first appears while we
+    wait is read from its start, so its first events are not lost."""
+    existed = os.path.exists(path)
+    while not os.path.exists(path):
+        time.sleep(poll)
+    f = open(path)
+    if existed:
+        f.seek(0, 2)
+    return f, os.fstat(f.fileno()).st_ino
+
+
 def tail_validation_log(logfile):
     current_run = {'time': '', 'files': 0, 'blocked': []}
-    while not os.path.exists(logfile): time.sleep(5)
     # Not a `with`: _tail_rotation_check may swap in a fresh fd on rotation.
     # validation.log is a rotate-logs.sh target, so the anchor is re-checked
     # on every EOF cycle to keep the CodeGuard lane on the live file.
-    f = open(logfile)
-    f.seek(0, 2)
-    _inode = os.fstat(f.fileno()).st_ino
+    f, _inode = _open_follow(logfile)
     try:
         while True:
             line = f.readline()
@@ -5976,9 +5986,7 @@ def tail_defenseclaw_audit(logfile):
         fh.seek(0, 2)
         return fh, os.fstat(fh.fileno()).st_ino
 
-    while not os.path.exists(logfile):
-        time.sleep(5)
-    f, current_inode = _open_and_seek_end(logfile)
+    f, current_inode = _open_follow(logfile)
     try:
         while True:
             line = f.readline()

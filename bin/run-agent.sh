@@ -151,6 +151,14 @@ conn.close()
 PYEOF
 }
 
+codeguard_walk() {
+    # One line per PR scan in validation.log, in validate-diff.sh's format, so
+    # the dashboard shows it in the run's Agent Walk next to the gate's scans.
+    local prefix=""
+    [ -n "${AETHER_TRACE_ID:-}" ] && prefix=" [${AETHER_TRACE_ID:0:8}]"
+    echo "$(date -u "+%Y-%m-%dT%H:%M:%SZ")${prefix} VALIDATE: CodeGuard PR #$1: $2" >> "$AC_LOGS/validation.log" 2>/dev/null || true
+}
+
 record_action() {
     # record_action ISSUE_NUMBER ACTION STATE OUTCOME [DETAIL]
     local issue_number="$1" action="$2" state="$3" outcome="$4" detail="${5:-}"
@@ -1479,6 +1487,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
             cg_err_msg=$(printf '%s' "$codeguard_json" | jq -r '(.errors // [])[0].error // "unreadable scanner output"' 2>/dev/null | head -c 200)
             record_action "$pr_number" "codeguard_pr" "error" "failure" "${cg_errs} file(s) not scanned: ${cg_err_msg}"
             log "CODEGUARD: PR #${pr_number} — scanner failed on ${cg_errs} file(s): ${cg_err_msg}"
+            codeguard_walk "$pr_number" "scanner failed on ${cg_errs} file(s)"
         fi
         local cg_filtered
         cg_filtered=$(printf '%s' "$codeguard_json" | jq -r '.filtered // {} | "\(.non_codeguard // 0) non-CodeGuard pattern(s), \(.outside_diff // 0) off the changed lines"' 2>/dev/null)
@@ -1494,8 +1503,10 @@ list_pr_files for the remainder before commenting on anything below this point]"
             codeguard_block=$(printf '%s\n\nWhen you finish, end your final message (after posting the review; it is read by the harness, not posted) with a fenced block tagged `codeguard-verdicts` holding a JSON array with one object per finding ID above: {"id": "CG1", "verdict": "confirmed" | "needs-human" | "false-positive", "reason": "one line"}. Base each verdict on the security-audit subagent'"'"'s triage when it ran, otherwise on your own reading of the code.' "$codeguard_block")
             record_action "$pr_number" "codeguard_pr" "scanned" "success" "${cg_count} finding(s); filtered ${cg_filtered}"
             log "CODEGUARD: PR #${pr_number} — ${cg_count} finding(s) on changed lines (filtered ${cg_filtered})"
+            codeguard_walk "$pr_number" "${cg_count} finding(s) on changed lines"
         elif [ "${cg_errs:-0}" -eq 0 ]; then
             record_action "$pr_number" "codeguard_pr" "clean" "success" "no findings; filtered ${cg_filtered}"
+            codeguard_walk "$pr_number" "no findings on changed lines"
         fi
         if [ "${cg_errs:-0}" -gt 0 ]; then
             codeguard_block=$(printf '%s%s- CodeGuard could not scan %s file(s): %s' "$codeguard_block" "${codeguard_block:+$'\n'}" "$cg_errs" "$cg_err_msg")
