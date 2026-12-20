@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
 
@@ -15,7 +16,12 @@ class Verdicts(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         (self.tmp / 'repo/src/core').mkdir(parents=True)
-        self.tool('qt/bin/moc', 'exit 0')
+        (self.tmp / 'repo/src/core/AdifParser.cpp').write_text('int x;\n')
+        # ccache and Ninja work in their own folders here.
+        patch = mock.patch.dict(os.environ, {'CCACHE_DIR': str(self.tmp / 'ccache')})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.tool('qt/bin/moc', 'touch "${@: -1}"')
 
     def tool(self, name, body):
         path = self.tmp / name
@@ -26,7 +32,8 @@ class Verdicts(unittest.TestCase):
     def run_script(self, script, target):
         """Run script with a compiler whose output is a program with the given body."""
         (self.tmp / 'target').write_text('#!/usr/bin/env bash\n' + target + '\n')
-        self.tool('llvm/bin/clang++', 'while [ "$1" != -o ]; do shift; done; cp "%s" "$2"; chmod 755 "$2"' % (self.tmp / 'target'))
+        self.tool('llvm/bin/clang++', 'while [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done; [ $# -gt 0 ] || { echo x; exit 0; }\n'
+                  'cp "%s" "$2"; chmod 755 "$2"' % (self.tmp / 'target'))
         out = self.tmp / 'verdict.json'
         env = {**os.environ, 'VALIDATOR_QT': str(self.tmp / 'qt'), 'VALIDATOR_LLVM': str(self.tmp / 'llvm')}
         env.pop('CXX', None)

@@ -1539,7 +1539,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     security_audit=$(otel_step "security triage" security_audit_block "$pr_head_path" "${codeguard_json:-}" "$pr_number" "PR" "$audit_forced_by" "$blast_reason")
 
     local prompt
-    prompt=$(render_skill_full "review-pr" "PR_NUMBER" "$pr_number" "PR_TITLE" "$pr_title" "PR_AUTHOR" "$pr_author" "PR_FILES" "$pr_files" "PR_DIFF" "$sanitized_diff" "COPILOT_COMMENTS" "$copilot_comments" "PR_COMMITS" "$commit_signatures" "CODEGUARD_FINDINGS" "$codeguard_block" "PR_HEAD_PATH" "$pr_head_path" "SECURITY_AUDIT" "$security_audit" "BLAST_RADIUS" "$blast_block")
+    prompt=$(render_skill_full "review-pr" "PR_NUMBER" "$pr_number" "PR_TITLE" "$pr_title" "PR_AUTHOR" "$pr_author" "PR_FILES" "$pr_files" "PR_DIFF" "$sanitized_diff" "COPILOT_COMMENTS" "$copilot_comments" "PR_COMMITS" "$commit_signatures" "CODEGUARD_FINDINGS" "$codeguard_block" "PR_HEAD_PATH" "$pr_head_path" "SECURITY_AUDIT" "$security_audit" "BLAST_RADIUS" "$blast_block" "BUILD_REPORT" "${PR_BUILD_REPORT:-There is no debug build result for this PR.}")
 
     cd "$WORKSPACE"
     run_claude "$prompt" "$review_log" || {
@@ -1651,10 +1651,55 @@ skill_review_prs() {
             continue
         fi
 
+        # The debug build of this head, started when it was pushed. The wait comes
+        # before the claim and may outlive the token.
+        local PR_BUILD_REPORT
+        PR_BUILD_REPORT=$(otel_step "debug build" pr_build_report "$pr_number" "$head_sha")
+        token=$(get_app_token)
+
         claim_acquire "review" "$pr_number" || { log "PR #${pr_number} review claimed by another run, skipping"; continue; }
         otel_step "review pr" review_single_pr "$pr_number" "$pr_title" "$pr_author" "$token" || continue
         count=$((count + 1))
     done
+}
+
+# The debug build's report on a PR head, as Markdown for the reviewer.
+pr_build_report() {
+    "$TOOL_PYTHON" "$AC_BIN/build_check.py" wait "$1" "$2" 2>>"$LOGDIR/orchestrator.log" \
+        || echo "There is no debug build result for this PR."
+}
+
+# Build the agent's fix and have Claude repair what it broke, twice at most.
+# Returns 1 when the fix still breaks the build or a test that passes on main.
+# No result from the builder is not a failure of the fix; the PR says so.
+BUILD_REPAIRS=2
+FIX_BUILD_REPORT=""
+build_gate() {
+    local number="$1" worktree="$2" round rc before prompt
+    for ((round = 0; ; round++)); do
+        rc=0
+        FIX_BUILD_REPORT=$("$TOOL_PYTHON" "$AC_BIN/build_check.py" fix "$number" "$worktree" 2>>"$LOGDIR/orchestrator.log") || rc=$?
+        case "$rc" in
+            0) record_action "$number" "debug_build" "passed" "success" "after ${round} repair(s)"; return 0 ;;
+            1) ;;
+            *) log "DEBUG BUILD: no result for issue #${number}"
+               record_action "$number" "debug_build" "no_result" "failure" "builder gave no result"; return 0 ;;
+        esac
+        log "DEBUG BUILD: the fix for issue #${number} failed (repair ${round} of ${BUILD_REPAIRS})"
+        [ "$round" -lt "$BUILD_REPAIRS" ] || break
+        before=$(git -C "$worktree" rev-parse HEAD)
+        prompt=$(render_skill "$(load_skill "build-fix")" "ISSUE_NUMBER" "$number" "BUILD_REPORT" "$FIX_BUILD_REPORT")
+        cd "$worktree"
+        run_claude "$prompt" "$LOGDIR/build-fix-${number}-$(date +%Y%m%d-%H%M%S).log" || break
+        [ "$(git -C "$worktree" rev-parse HEAD)" != "$before" ] || break
+        if ! "$AC_BIN/validate-diff.sh" "$worktree" 2>&1; then
+            log "DEBUG BUILD: the repair for issue #${number} failed validation"
+            git -C "$worktree" reset -q --hard "$before"
+            break
+        fi
+    done
+    record_action "$number" "debug_build" "failed" "failure" "after ${round} repair(s)"
+    return 1
 }
 
 # =====================================================================
@@ -2751,6 +2796,23 @@ work that is already merged."
                 cd "$WORKTREE"
             fi
 
+            # The fix must compile and pass every test that passes on main.
+            if ! otel_step "debug build" build_gate "$number" "$WORKTREE"; then
+                token=$(get_app_token)
+                set_state "issue_${number}_state" "failed"
+                remove_label "$number" "claude-active" "$token"
+                post_bot_comment "/repos/${REPO}/issues/${number}/comments" "$token" \
+                    "$(jq -n --arg r "$FIX_BUILD_REPORT" '{body: ("Claude here. I wrote a fix for this issue, but it did not pass the debug build, so I have not opened a PR.\n\n" + $r + "\n\nI will not retry until you reply.")}')" \
+                    issue_comment > /dev/null 2>&1 || true
+                cd "$WORKSPACE"
+                git worktree remove "$WORKTREE" --force 2>/dev/null
+                git branch -D "$branch" 2>/dev/null
+                processed=$((processed + 1))
+                break
+            fi
+            token=$(get_app_token)
+            cd "$WORKTREE"
+
             # ORCHESTRATOR: Push to remote as a SIGNED commit
             # Use createCommitOnBranch GraphQL — commits made via the GitHub
             # API on behalf of a GitHub App are auto-signed with GitHub's key,
@@ -2816,7 +2878,7 @@ work that is already merged."
             changed_files=$(git -C "$WORKTREE" diff --name-only main 2>/dev/null | head -30 || true)
             diff_stat=$(git -C "$WORKTREE" diff --stat main 2>/dev/null | tail -5 || true)
             pr_body_file="/tmp/pr-body-${number}.txt"
-            ISSUE_NUMBER="$number" COMMIT_SUBJECT="$commit_subject"             CHANGED_FILES="$changed_files" DIFF_STAT="$diff_stat"             python3 - > "$pr_body_file" <<'PYEOF'
+            ISSUE_NUMBER="$number" COMMIT_SUBJECT="$commit_subject"             CHANGED_FILES="$changed_files" DIFF_STAT="$diff_stat" BUILD_REPORT="$FIX_BUILD_REPORT" python3 - > "$pr_body_file" <<'PYEOF'
 import os
 issue = os.environ["ISSUE_NUMBER"]
 subject = os.environ.get("COMMIT_SUBJECT", "See commit history")
@@ -2838,6 +2900,10 @@ Fixes #{issue}
 ```
 {stat}
 ```
+
+### Debug build
+
+{os.environ.get("BUILD_REPORT") or "No debug build ran for this change."}
 
 ---
 Generated by AetherClaude (automated agent for AetherSDR)""", end="")

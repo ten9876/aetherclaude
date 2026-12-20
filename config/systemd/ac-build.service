@@ -1,32 +1,46 @@
 [Unit]
-Description=Build AetherSDR with Ninja and ccache
+Description=Debug build and tests of AetherSDR main
 RequiresMountsFor=/srv/aetherclaude
+Wants=ac-jobserver.service
+Requires=ac-build-source.service
+After=ac-build-source.service ac-jobserver.service
+ConditionPathExists=/srv/aetherclaude/checks/main/new.tar
 
 [Service]
 Type=oneshot
 Slice=ac-build.slice
 User=acbuild
 Group=acbuild
-WorkingDirectory=/srv/aetherclaude/build
-BindReadOnlyPaths=/srv/aetherclaude/workspace/AetherSDR:/src
-Environment=CCACHE_DIR=/srv/aetherclaude/build/ccache
-Environment=CCACHE_MAXSIZE=40G
-Environment=CMAKE_BUILD_PARALLEL_LEVEL=12
-Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src
-ExecStart=/usr/bin/cmake -S /src -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-ExecStart=/usr/bin/cmake --build out --target AetherSDR
-ExecStart=/usr/bin/ccache --show-stats
+StandardInput=file:/srv/aetherclaude/checks/main/new.tar
+StandardOutput=journal
+StandardError=journal
+SupplementaryGroups=acjobs
+StateDirectory=ac-check/main
+ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/debug-build.sh main
+ExecStartPost=/usr/bin/bash /srv/aetherclaude/repo/bin/build-source.sh publish
+ExecStopPost=/usr/bin/rm -f /srv/main/new.tar
+TimeoutStartSec=5h
 Nice=10
-TimeoutStartSec=90min
 PrivateNetwork=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
+PrivatePIDs=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/srv/aetherclaude/build
-InaccessiblePaths=/srv/aetherclaude/data /srv/aetherclaude/state /srv/aetherclaude/logs
+TemporaryFileSystem=/srv
+BindReadOnlyPaths=/srv/aetherclaude/repo/bin
+BindPaths=/srv/aetherclaude/checks/base:/srv/base /srv/aetherclaude/checks/main:/srv/main
+BindPaths=/srv/aetherclaude/checks/run/main:/srv/build
+BindPaths=/var/lib/ac-check/main:/srv/out /srv/aetherclaude/checks/lock:/srv/lock
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes

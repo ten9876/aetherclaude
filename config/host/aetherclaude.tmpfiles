@@ -1,2 +1,15 @@
 # Shared PID locks must be visible to the dashboard and transient agent units.
 d /run/aetherclaude 0750 aetherclaude aetherclaude -
+# Logs of finished debug builds are kept for two weeks.
+e /var/lib/ac-check - - - 14d
+# Debug builds: requests from the agent, main's cache and results, finished results.
+d /srv/aetherclaude/checks 0755 root root -
+d /srv/aetherclaude/checks/in 0755 aetherclaude aetherclaude -
+d /srv/aetherclaude/checks/main 0755 acbuild acbuild -
+d /srv/aetherclaude/checks/base 0755 acbuild acbuild -
+d /srv/aetherclaude/checks/base/shared 0755 acbuild acbuild -
+d /srv/aetherclaude/checks/run 0755 root root -
+d /srv/aetherclaude/checks/run/check 0700 accheck accheck -
+d /srv/aetherclaude/checks/run/main 0700 acbuild acbuild -
+d /srv/aetherclaude/checks/lock 0755 root root -
+f /srv/aetherclaude/checks/lock/build 0666 root root -

@@ -43,6 +43,7 @@ done
 [ -f "$HARNESS" ] || { echo "missing harness $HARNESS" >&2; exit 2; }
 
 source "$SELF_DIR/validator-toolchain.sh" || { echo "Qt moc or LLVM clang++ not found" >&2; exit 3; }
+source "$SELF_DIR/validator-build.sh" || exit 3
 
 BUILD="$(mktemp -d -t fuzz.XXXXXX)" || exit 3; ART="$BUILD/artifacts"; CORP="$BUILD/corpus"
 mkdir -p "$ART" "$CORP"
@@ -56,16 +57,16 @@ QString CtyDatParser::resolvePrimaryPrefix(const QString&) const { return {}; }
 }
 CPP
 
-"$MOC" -I"$REPO/src" "$REPO/src/core/AdifParser.h" -o "$BUILD/moc_AdifParser.cpp" 2>"$BUILD/moc.err" \
+ln -s "$(cd "$REPO" && pwd)" "$BUILD/target"
+(cd "$BUILD" && "$MOC" -Itarget/src target/src/core/AdifParser.h -o moc_AdifParser.cpp) 2>"$BUILD/moc.err" \
   || { echo "moc failed:"; cat "$BUILD/moc.err"; exit 3; }
 
 SAN="-fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g"
 BIN="$BUILD/fuzz_bin"
 
 echo "== building libFuzzer target ($FILE) under fuzzer+ASan+UBSan =="
-if ! "$LLVM_CXX" -std=c++20 $SAN -I"$REPO/src" "${QT_INC[@]}" \
-      "$REPO/$FILE" "$BUILD/moc_AdifParser.cpp" "$BUILD/stubs.cpp" "$HARNESS" \
-      "${QT_LINK[@]}" -o "$BIN" 2>"$BUILD/build.err"; then
+if ! validator_build "$(basename "$BIN")" "$LLVM_CXX" "-std=c++20 $SAN -Itarget/src ${QT_INC[*]}" \
+      "target/$FILE" moc_AdifParser.cpp stubs.cpp "$(realpath "$HARNESS")"; then
   echo "BUILD FAILED:"; tail -30 "$BUILD/build.err"; exit 3
 fi
 echo "  built: $BIN"

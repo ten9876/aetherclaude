@@ -2,7 +2,8 @@
 Description=Scheduled AetherClaude job %i
 RequiresMountsFor=/srv/aetherclaude /home/aetherclaude
 Requires=ac-firewall.service tinyproxy.service
-After=ac-firewall.service tinyproxy.service network.target
+After=ac-firewall.service tinyproxy.service network.target ac-jobserver.service
+Wants=ac-jobserver.service
 ConditionPathExists=/etc/aetherclaude/production-enabled
 
 [Service]
@@ -13,6 +14,11 @@ Group=aetherclaude
 WorkingDirectory=/srv/aetherclaude/repo
 Environment=PATH=/srv/aetherclaude/repo/.venv/bin:/home/aetherclaude/.local/bin:/usr/local/bin:/usr/bin
 Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+# Any build started here uses Ninja, ccache and the shared job slots.
+Environment=CMAKE_GENERATOR=Ninja CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+Environment=CCACHE_DIR=/home/aetherclaude/.cache/ccache CCACHE_MAXSIZE=5G
+Environment="MAKEFLAGS=-j --jobserver-auth=fifo:/run/ac-jobserver/fifo"
+SupplementaryGroups=acjobs
 Environment=CODEGRAPH_DB=/srv/aetherclaude/graph/codegraph.db EVENTS_DB=/srv/aetherclaude/data/events.db AETHERSDR_ROOT=/srv/aetherclaude/workspace/AetherSDR
 Environment=AETHER_EVAL_DATASETS=/srv/aetherclaude/data/eval-datasets
 ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/scheduled-task.sh %i

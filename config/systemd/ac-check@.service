@@ -1,0 +1,42 @@
+[Unit]
+Description=Debug build and tests of %i
+RequiresMountsFor=/srv/aetherclaude
+Wants=ac-jobserver.service
+After=ac-jobserver.service
+
+[Service]
+Type=oneshot
+Slice=ac-build.slice
+User=accheck
+Group=accheck
+StandardInput=file:/srv/aetherclaude/checks/in/%i.tar
+StandardOutput=journal
+StandardError=journal
+SupplementaryGroups=acjobs
+StateDirectory=ac-check/%i
+ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/debug-build.sh %i
+TimeoutStartSec=5h
+Nice=10
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivatePIDs=yes
+ProtectHome=yes
+ProtectSystem=strict
+TemporaryFileSystem=/srv
+BindReadOnlyPaths=/srv/aetherclaude/repo/bin
+BindReadOnlyPaths=/srv/aetherclaude/checks/base:/srv/base
+BindPaths=/srv/aetherclaude/checks/run/check:/srv/build
+BindPaths=/var/lib/ac-check/%i:/srv/out /srv/aetherclaude/checks/lock:/srv/lock
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes

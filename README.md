@@ -115,6 +115,30 @@ Beyond containing the agent, AetherClaude hunts for vulnerabilities in the
 Findings surface as GitHub advisory comments and on the dashboard's
 **Antares Detector** scanner panel (Ops view).
 
+## Debug builds
+
+On the Linux host every AetherSDR change is built before it can reach `main`:
+each pull request when it is opened or updated, and each of the agent's own fixes
+before its PR exists. A build is Debug with AddressSanitizer and
+UndefinedBehaviorSanitizer, uses Ninja and ccache, and runs the whole test suite.
+
+- **What is built** is the change merged with `main`. `main` itself is built
+  after it moves (`ac-build.timer`), and a change answers only for compile
+  errors and for tests that pass on `main`.
+- **Pull requests** (`bin/build_check.py`): the reviewer gets the report, and a
+  failure is posted as one comment that later pushes update.
+- **The agent's fixes**: Claude gets up to two rounds to repair a failure. A fix
+  that still fails is not pushed, and the issue gets the report.
+- **Sandbox** (`ac-check@.service`): a separate account without a network. It
+  reads `main`'s compiler cache and cannot change it.
+- **Job slots** (`ac-jobserver.service`): all Ninja and make builds on the host
+  share one pool.
+
+```bash
+journalctl -u 'ac-check@*' -u ac-build     # what was built, and the outcome
+ls /var/lib/ac-check/pr-123                # logs and result.json of one PR
+```
+
 ## Evaluation (Galileo)
 
 Enforcement proves a run stayed *contained*; evaluation measures whether it was
