@@ -14710,6 +14710,9 @@ def main():
     except Exception as _e:
         _log_exc('migrate_eslogger_rows', _e)
     load_memory_buffer()
+    # Before any thread starts: threads importing the same packages at the same
+    # time can deadlock the import, which leaves tracing off until a restart.
+    _init_dashboard_tracing()
     threading.Thread(target=tail_sessions,daemon=True).start()
     threading.Thread(target=tail_orchestrator_skills,args=(ORCHESTRATOR_LOG,),daemon=True).start()
     threading.Thread(target=tail_defenseclaw_audit,args=(DEFENSECLAW_AUDIT_LOG,),daemon=True).start()
@@ -14737,7 +14740,6 @@ def main():
     threading.Thread(target=db_trace_backfill_correlator,daemon=True).start()
     threading.Thread(target=track_active_trace,daemon=True).start()
     threading.Thread(target=warmup_claude_active_traces,daemon=True).start()
-    _init_dashboard_tracing()
     s=_DashboardServer((a.bind,a.port),H);print(f"Dashboard at http://{a.bind}:{a.port}")
     try:s.serve_forever()
     except KeyboardInterrupt:print("\nShutdown")
