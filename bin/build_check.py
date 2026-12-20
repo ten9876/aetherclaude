@@ -10,6 +10,7 @@ returns was produced while running the change under test, so it is read as
 untrusted text.
 """
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,20 +151,25 @@ def wait_for(unit, limit):
     return False
 
 
+def recipe():
+    """Identifies how builds are made; main's result records it (build-source.sh)."""
+    return hashlib.sha256((BIN / 'debug-build.sh').read_bytes()).hexdigest()
+
+
 def baseline_for(repo, commit):
-    """Main's result, from a build that has every main commit the change is based
-    on. With an older one, failures that newer main commits brought would be
+    """Main's result, from a build made the same way that has every main commit
+    the change is based on. With an older one, failures that newer main commits brought would be
     blamed on the change. Main is built first if need be; {} if that fails."""
     fork = git('merge-base', 'origin/main', commit, cwd=repo).stdout.strip()
     for attempt in range(3):
         baseline = read_json(CHECKS / 'base/result.json')
         base = baseline.get('source')
-        if isinstance(base, str) and re.fullmatch(r'[0-9a-f]{40}', base) \
+        if isinstance(base, str) and re.fullmatch(r'[0-9a-f]{40}', base) and baseline.get('recipe') == recipe() \
                 and git('merge-base', '--is-ancestor', fork, base, cwd=repo, check=False).returncode == 0:
             return baseline
         if attempt == 2:
             break
-        log(f'main has to be built first: {fork[:9]} is newer than its last build')
+        log(f'main has to be built first: its last build does not cover {fork[:9]} or was made differently')
         # The second request starts a new build if one from before was running.
         if send('build') != 'queued' or not wait_for('ac-build.service', BUILD_LIMIT):
             break

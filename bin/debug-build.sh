@@ -25,8 +25,9 @@ tar -x --no-same-owner -C src || { report "$NAME" error "The source could not be
 
 # Debug keeps Qt's and the C library's assertions. The sanitizer flags match
 # AetherSDR's own ASan + UBSan lane, so undefined behaviour fails the test.
+# Without -O1 the signal-processing tests take three times as long.
 SAN="-fsanitize=address,undefined"
-export CFLAGS="$SAN -fno-sanitize-recover=undefined -fno-omit-frame-pointer -gz=zstd"
+export CFLAGS="$SAN -fno-sanitize-recover=undefined -fno-omit-frame-pointer -gz=zstd -O1"
 export CXXFLAGS="$CFLAGS -D_GLIBCXX_ASSERTIONS" LDFLAGS="$SAN"
 export TMPDIR=/srv/build/tmp HOME=/srv/build/home XDG_RUNTIME_DIR=/srv/build/run
 # Main fills the shared cache. Other builds only read it, and what they compile

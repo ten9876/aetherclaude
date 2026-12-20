@@ -123,7 +123,7 @@ class Requests(unittest.TestCase):
         self.main_builds = []
         self.base = self.commit('a.txt', 'one\n')
         self.git('update-ref', 'refs/remotes/origin/main', self.base)
-        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.base}))
         for name, value in {'CHECKS': self.dir / 'checks', 'RESULTS': self.dir / 'results', 'STATE': self.dir / 'state',
                             'WORKSPACE': str(self.repo), 'send': self.send, 'unit_state': lambda unit: 'inactive',
                             'log': lambda m: None}.items():
@@ -146,7 +146,7 @@ class Requests(unittest.TestCase):
         self.sent.append(request)
         if request == 'build':
             if self.main_builds:
-                (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.main_builds.pop(0)}))
+                (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.main_builds.pop(0)}))
             return 'queued'
         name = request.removeprefix('check-')
         tar = self.dir / f'checks/in/{name}.tar'
@@ -164,7 +164,7 @@ class Requests(unittest.TestCase):
         change = self.branch('b.txt', 'b\n')
         self.git('checkout', '-q', 'main')
         self.base = self.commit('c.txt', 'c\n')
-        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.base}))
         r = check.build('pr-5', self.repo, change)
         self.assertEqual((r['state'], r['merged'], self.sent), ('passed', True, ['check-pr-5']))
         self.assertEqual(self.built, [['a.txt', 'b.txt', 'c.txt']])
@@ -178,13 +178,20 @@ class Requests(unittest.TestCase):
         r = check.build('pr-5', self.repo, change)
         self.assertEqual((r['state'], r['base'], self.sent), ('passed', newer, ['build', 'build', 'check-pr-5']))
         self.sent.clear()
-        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.base}))
         r = check.build('pr-5', self.repo, change)
         self.assertEqual((r['state'], self.sent), ('error', ['build', 'build']))
 
+    def test_a_main_built_differently_is_built_again(self):
+        change = self.branch('b.txt', 'b\n')
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': 'other', 'source': self.base}))
+        self.main_builds = [self.base]
+        self.assertEqual(check.build('pr-5', self.repo, change)['state'], 'passed')
+        self.assertEqual(self.sent, ['build', 'check-pr-5'])
+
     def test_failures_of_the_main_it_was_merged_with_do_not_count(self):
         change = self.branch('b.txt', 'b\n')
-        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base, 'failing': ['old']}))
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.base, 'failing': ['old']}))
         failed = [{'test': 'old', 'output': [], 'frames': []}]
         self.reply = {**PASS, 'state': 'failed', 'failed': failed}
         r = check.build('pr-5', self.repo, change)
@@ -197,7 +204,7 @@ class Requests(unittest.TestCase):
         change = self.branch('a.txt', 'two\n')
         self.git('checkout', '-q', 'main')
         self.base = self.commit('a.txt', 'three\n')
-        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'recipe': check.recipe(), 'source': self.base}))
         r = check.build('pr-5', self.repo, change)
         self.assertFalse(r['merged'])
         self.assertIn('does not merge cleanly', check.describe(r))
@@ -260,6 +267,40 @@ class Requests(unittest.TestCase):
             check.check_pr(5)
             self.assertEqual(len(self.sent), builds + 1)
             self.assertEqual(check.saved(5)['result'], {'state': 'skipped'})
+
+
+class Source(unittest.TestCase):
+    """build-source.sh with its two folders moved into a temporary one."""
+    def test_main_is_built_once_per_commit_and_recipe(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for name in ('main', 'out', 'base', 'bin', 'up'):
+                (tmp / name).mkdir()
+            run = lambda *a, **kw: subprocess.run(a, check=True, capture_output=True, text=True, **kw).stdout
+            git = lambda *a: run('git', '-C', str(tmp / 'up'), '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', *a)
+            git('init', '-q', '-b', 'main')
+            (tmp / 'up/a').write_text('a')
+            git('add', 'a')
+            git('commit', '-q', '-m', 'a')
+            text = (ROOT / 'bin/build-source.sh').read_text()
+            for old, new in (('/srv/aetherclaude/checks/main', tmp / 'main'), ('/srv/main', tmp / 'main'), ('/srv/out', tmp / 'out'),
+                             ('/srv/base', tmp / 'base'), ('https://github.com/aethersdr/AetherSDR.git', f"file://{tmp / 'up'}")):
+                text = text.replace(old, str(new))
+            (tmp / 'bin/build-source.sh').write_text(text)
+            (tmp / 'bin/debug-build.sh').write_text('one')
+            step = lambda what: run('bash', str(tmp / 'bin/build-source.sh'), what)
+            step('fetch')
+            self.assertTrue((tmp / 'main/new.tar').is_file())
+            (tmp / 'out/result.json').write_text('{"state": "passed"}')
+            step('publish')
+            with mock.patch.object(check, 'BIN', tmp / 'bin'):
+                self.assertEqual(json.loads((tmp / 'base/result.json').read_text()),
+                                 {'state': 'passed', 'source': git('rev-parse', 'HEAD').strip(), 'recipe': check.recipe()})
+            step('fetch')
+            self.assertFalse((tmp / 'main/new.tar').exists())
+            (tmp / 'bin/debug-build.sh').write_text('two')
+            step('fetch')
+            self.assertTrue((tmp / 'main/new.tar').is_file())
 
 
 class Wiring(unittest.TestCase):
