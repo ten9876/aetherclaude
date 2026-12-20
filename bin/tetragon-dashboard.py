@@ -235,8 +235,8 @@ import re as _re
 _SECRET_PATTERNS = [
     # GitHub tokens (PAT, app, oauth, user-to-server)
     (_re.compile(r'(github_pat_[A-Za-z0-9_]{20,})'), '***'),
-    (_re.compile(r'(ghp_[A-Za-z0-9]{20,})'), '***'),
-    (_re.compile(r'(ghs_[A-Za-z0-9]{20,})'), '***'),
+    (_re.compile(r'(ghp_[A-Za-z0-9_.-]{20,})'), '***'),
+    (_re.compile(r'(ghs_[A-Za-z0-9_.-]{20,})'), '***'),
     (_re.compile(r'(gho_[A-Za-z0-9]{20,})'), '***'),
     (_re.compile(r'(ghu_[A-Za-z0-9]{20,})'), '***'),
     # Authorization headers (redact token value OR variable reference)
@@ -282,8 +282,8 @@ def _redact(text):
 # which is unique to that scrubber — not something legitimate text would
 # contain — so it's a safe filter. Bumps the existing `suppressed` counter.
 _SCRUBBER_NOISE_PATTERNS = [
-    _re.compile(r'ghs_\[A-Za-z0-9\]'),
-    _re.compile(r'ghp_\[A-Za-z0-9\]'),
+    _re.compile(r'ghs_\[A-Za-z0-9'),
+    _re.compile(r'ghp_\[A-Za-z0-9'),
     _re.compile(r'github_pat_\[A-Za-z0-9'),
     _re.compile(r'sk-ant-\[A-Za-z0-9'),
     # sed atomic-write temp file: .claude/projects/.../.!<pid>!<orig>.jsonl
@@ -5912,8 +5912,8 @@ def tail_sessions():
                                 elif name == 'Bash':
                                     cmd = (inp.get('command') or '')[:60]
                                     # Redact any credentials in bash commands
-                                    cmd = re.sub(r'ghp_[A-Za-z0-9]{10,}', 'ghp_***', cmd)
-                                    cmd = re.sub(r'ghs_[A-Za-z0-9]{10,}', 'ghs_***', cmd)
+                                    cmd = re.sub(r'ghp_[A-Za-z0-9_.-]{10,}', 'ghp_***', cmd)
+                                    cmd = re.sub(r'ghs_[A-Za-z0-9_.-]{10,}', 'ghs_***', cmd)
                                     detail = cmd
                                 elif 'mcp__' in name:
                                     detail = name.split('__')[-1]
@@ -6566,10 +6566,10 @@ def process_event(event):
         else: return
         # Redact credentials from args before storing
         if entry.get('args'):
-            entry['args'] = re.sub(r'ghp_[A-Za-z0-9]{36}', 'ghp_***', entry['args'])
-            entry['args'] = re.sub(r'ghs_[A-Za-z0-9]{36}', 'ghs_***', entry['args'])
+            entry['args'] = re.sub(r'ghp_[A-Za-z0-9_.-]{36,}', 'ghp_***', entry['args'])
+            entry['args'] = re.sub(r'ghs_[A-Za-z0-9_.-]{36,}', 'ghs_***', entry['args'])
             entry['args'] = re.sub(r'github_pat_[A-Za-z0-9_]{20,}', 'github_pat_***', entry['args'])
-            entry['args'] = re.sub(r'sk-ant-[A-Za-z0-9\-]{20,}', 'sk-ant-***', entry['args'])
+            entry['args'] = re.sub(r'sk-ant-[A-Za-z0-9_\-]{20,}', 'sk-ant-***', entry['args'])
             entry['args'] = re.sub(r'Authorization: (token|Bearer) [A-Za-z0-9_\-]+', 'Authorization: \1 ***', entry['args'])
         entry['is_agent'] = (entry['uid'] == AETHERCLAUDE_UID)
         if entry['is_agent']:
