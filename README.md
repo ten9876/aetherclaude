@@ -173,6 +173,9 @@ New units are installed but not enabled.
 The dashboard's Batch Triage button needs a PIN, set on the host with
 `sudo python3 -I /usr/local/lib/aetherclaude/dispatch.py --set-pin`.
 
+DefenseClaw's terminal dashboard, for viewing only:
+`ssh -t <host> sudo /srv/aetherclaude/repo/bin/operator-tui.sh`.
+
 ### On a Mac host
 
 ```bash

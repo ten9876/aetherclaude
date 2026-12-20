@@ -95,7 +95,7 @@ def collect_network() -> list[dict[str, Any]]:
         "type": "application",
         "name": "cloudflared",
         "version": cf_short or "unknown",
-        "description": "Cloudflare tunnel daemon — exposes dashboard.aethersdr.com / tui.aethersdr.com / ssh.aethersdr.com",
+        "description": "Cloudflare tunnel daemon — exposes dashboard.aethersdr.com",
         "purl": ("pkg:alpm/arch/cloudflared" if LINUX else "pkg:brew/cloudflared") + (f"@{cf_short}" if cf_short else ""),
         "properties": _props(
             ("layer", "1-network"),

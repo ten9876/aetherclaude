@@ -6913,7 +6913,6 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
       <a href="/leaderboard" target="_blank">Leaderboard &#x2197;</a>
       <a href="/codegraph" target="_blank">Codegraph &#x2197;</a>
       <a href="/cartographer" target="_blank">Cartographer &#x2197;</a>
-      <a href="#" onclick="openOperatorTui();document.getElementById('hmenu').removeAttribute('open');return false">Operator TUI &#x2197;</a>
       <a href="#" onclick="showBatchTriage();document.getElementById('hmenu').removeAttribute('open');return false">Batch Triage&hellip;</a>
       <a href="#" onclick="showConstitution();document.getElementById('hmenu').removeAttribute('open');return false">Foundry Security Spec</a>
       <a href="#" onclick="showWhitepaper();document.getElementById('hmenu').removeAttribute('open');return false">Defense-in-Depth Whitepaper</a>
@@ -8786,17 +8785,6 @@ document.getElementById('modal-body').innerHTML=h;
 document.getElementById('modal').classList.add('show');
 }
 function closeWp(){document.getElementById('wp-modal').classList.remove('show')}
-// Pick the right TUI URL based on how the dashboard itself was reached:
-// when accessed via the cloudflared tunnel the dashboard is on HTTPS but
-// :7681 isn't tunneled at the same hostname, so route to a sibling
-// tui.<domain> route. On LAN the TUI is just the same hostname on :7681.
-function openOperatorTui(){
-  const host=location.hostname;
-  const url=host.endsWith('.aethersdr.com')
-    ? 'https://tui.aethersdr.com/'
-    : `${location.protocol}//${host}:7681/`;
-  window.open(url,'_blank');
-}
 applyView();
 pollTrends();setInterval(pollTrends,TREND_POLL_MS);
 refresh();
