@@ -51,7 +51,8 @@ if [ -p "$POOL" ]; then export MAKEFLAGS="-j --jobserver-auth=fifo:$POOL"; JOBAR
 timeout 90m cmake --build out -- "${JOBARG[@]}" -k 50 >/srv/out/build.log 2>&1 9>&- || { report "$NAME" build; exit 1; }
 say "$NAME: compiled; $(ccache --print-stats | awk '/^(direct|preprocessed)_cache_hit|^remote_storage_hit|^cache_miss/{printf "%s=%s ", $1, $2}')"
 
-export QT_QPA_PLATFORM=offscreen QT_NO_GLIB=1
+# Qt would write to the host's journal; its messages belong in the test output.
+export QT_QPA_PLATFORM=offscreen QT_NO_GLIB=1 QT_FORCE_STDERR_LOGGING=1
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:strict_string_checks=1:detect_stack_use_after_return=1:print_summary=1
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:print_summary=1 LSAN_OPTIONS=print_suppressions=0
 # Known run times let ctest start the longest tests first.

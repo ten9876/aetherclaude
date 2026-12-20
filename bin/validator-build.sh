@@ -19,5 +19,8 @@ validator_build() {
         done
         printf 'build %s: link%s\n' "$out" "$objs"
     } > "$BUILD/build.ninja"
+    # Ninja refuses to start when MAKEFLAGS names a job slot pool that is gone.
+    local pool="${MAKEFLAGS:-}"; pool="${pool##*fifo:}"
+    [ -z "${MAKEFLAGS:-}" ] || [ -p "${pool%% *}" ] || local MAKEFLAGS=
     CCACHE_NOHASHDIR=1 ninja -C "$BUILD" "$out" > "$BUILD/build.err" 2>&1
 }
