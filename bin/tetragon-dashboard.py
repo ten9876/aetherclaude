@@ -4220,6 +4220,41 @@ def deploy_watch():
             _log_exc('deploy_watch', _e, every=600)
         time.sleep(DEPLOY_CHECK_SECS)
 
+# ── Batch triage button ─────────────────────────────────────────────────
+# The PIN is checked by the dispatcher, not here. One attempt is in flight at
+# a time, so guesses never use up the dispatcher's connections, which webhook
+# jobs share.
+BATCH_TRIAGE_REPLIES = {
+    'queued': (202, 'Batch triage started.'),
+    'running': (409, 'A batch triage is already running.'),
+    'wrong-pin': (403, 'Wrong PIN.'),
+    'locked': (429, 'Too many wrong PINs. Try again in 15 minutes.'),
+    'no-pin': (503, 'No PIN has been set on the host yet.'),
+}
+_batch_triage_attempt = threading.Lock()
+
+def start_batch_triage(body):
+    """(status, message) for a POST to /api/batch-triage."""
+    try:
+        pin = json.loads(body)['pin']
+        valid = isinstance(pin, str) and re.fullmatch(r'[0-9]{6,12}', pin)
+    except (ValueError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        return 400, 'The PIN is 6 to 12 digits.'
+    if not LINUX:
+        return 501, 'Batch triage can only be started from here on the Linux host.'
+    if not _batch_triage_attempt.acquire(blocking=False):
+        return 429, 'Another attempt is being checked. Try again.'
+    try:
+        from ac_request import send
+        return BATCH_TRIAGE_REPLIES.get(send(f'batch-triage {pin}'), (503, 'The job dispatcher refused the request.'))
+    except Exception as e:
+        _log_exc('batch_triage', e)
+        return 503, 'The job dispatcher did not answer.'
+    finally:
+        _batch_triage_attempt.release()
+
 def _origin_errors(lines):
     return sum(1 for l in lines if _ORIGIN_ERROR in l and _ORIGIN_SELF in l)
 
@@ -6879,6 +6914,7 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
       <a href="/codegraph" target="_blank">Codegraph &#x2197;</a>
       <a href="/cartographer" target="_blank">Cartographer &#x2197;</a>
       <a href="#" onclick="openOperatorTui();document.getElementById('hmenu').removeAttribute('open');return false">Operator TUI &#x2197;</a>
+      <a href="#" onclick="showBatchTriage();document.getElementById('hmenu').removeAttribute('open');return false">Batch Triage&hellip;</a>
       <a href="#" onclick="showConstitution();document.getElementById('hmenu').removeAttribute('open');return false">Foundry Security Spec</a>
       <a href="#" onclick="showWhitepaper();document.getElementById('hmenu').removeAttribute('open');return false">Defense-in-Depth Whitepaper</a>
     </div>
@@ -8113,6 +8149,24 @@ document.getElementById('eval-panel').innerHTML=h;
 let lastData={};
 function storeData(d){lastData=d}
 function closeModal(){document.getElementById('modal').classList.remove('show')}
+function showBatchTriage(){
+document.getElementById('modal-title').textContent='Batch Triage';
+document.getElementById('modal-body').innerHTML='<p style="color:#8598b4;margin-bottom:12px">Triages every open issue that has no triage label yet. It posts public comments on GitHub and can close issues that have no usable detail.</p>'+
+'<form id="bt-form" style="display:flex;gap:8px;align-items:center"><label for="bt-pin">PIN</label>'+
+'<input id="bt-pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6,12}" maxlength="12" required style="background:var(--bg);border:1px solid var(--line-hi);color:var(--ink-soft);border-radius:6px;padding:5px 8px;width:130px">'+
+'<button class="fbtn" id="bt-go" type="submit">Start batch triage</button></form><p id="bt-msg" role="status" style="margin-top:12px;min-height:1.2em"></p>';
+document.getElementById('modal').classList.add('show');
+const pin=document.getElementById('bt-pin'),go=document.getElementById('bt-go'),msg=document.getElementById('bt-msg');
+pin.focus();
+document.getElementById('bt-form').addEventListener('submit',async ev=>{
+ev.preventDefault();go.disabled=true;msg.textContent='Checking…';
+try{
+const r=await fetch('/api/batch-triage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:pin.value})});
+msg.textContent=(await r.json()).message;
+}catch(e){msg.textContent='No answer from the dashboard. Check whether a batch started before trying again.'}
+pin.value='';go.disabled=false;
+});
+}
 function showMcpScan(){
 const r=lastData.rings||{};
 let h='<p style="color:#607080;margin-bottom:12px">YARA + Prompt Defense analysis of MCP server tool declarations</p>';
@@ -14050,7 +14104,21 @@ a{{color:#0a6aba}}
                 self._send_json({'issues':[],'total':0,'error':str(ex)})
         else:self.send_response(404);self.end_headers()
     def do_POST(self):
-        if self.path == '/api/ingest':
+        if self.path == '/api/batch-triage':
+            length = self.headers.get('Content-Length', '')
+            if not (self.headers.get('Content-Type') or '').startswith('application/json'):
+                status, message = 415, 'Send JSON.'
+            elif not re.fullmatch(r'[0-9]{1,3}', length):
+                status, message = 413, 'Request too large.'
+            else:
+                status, message = start_batch_triage(self.rfile.read(int(length)))
+            if status == 202:
+                with lock:
+                    append_event({'time': now_utc_iso(), 'type': 'WEBHOOK', 'uid': 0, 'binary': 'trigger',
+                                  'args': 'Batch triage started from the dashboard', 'policy': '',
+                                  'is_agent': True, 'source': 'webhook'})
+            self._send_body(json.dumps({'message': message}).encode(), 'application/json', status)
+        elif self.path == '/api/ingest':
             # Accept events from PI and PIII
             import hmac, hashlib
             content_length = int(self.headers.get('Content-Length', 0))

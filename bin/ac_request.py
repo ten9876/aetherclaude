@@ -2,13 +2,18 @@
 import socket
 
 
-def request_job(key):
+def send(request):
+    """Send one request line to the dispatcher and return its reply word."""
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(12)
         client.connect('/run/ac-dispatch.sock')
-        client.sendall(key.encode('ascii') + b'\n')
-        if client.makefile('rb').readline(20) != b'queued\n':
-            raise RuntimeError('job rejected')
+        client.sendall(request.encode('ascii') + b'\n')
+        return client.makefile('rb').readline(20).decode('ascii').strip()
+
+
+def request_job(key):
+    if send(key) != 'queued':
+        raise RuntimeError('job rejected')
 
 
 if __name__ == '__main__':

@@ -170,6 +170,9 @@ python3 -I /usr/local/lib/aetherclaude/ac-deploy.py --dry-run   # as root: plan 
 
 New units are installed but not enabled.
 
+The dashboard's Batch Triage button needs a PIN, set on the host with
+`sudo python3 -I /usr/local/lib/aetherclaude/dispatch.py --set-pin`.
+
 ### On a Mac host
 
 ```bash
