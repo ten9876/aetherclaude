@@ -15,7 +15,10 @@ Writes JSON to stdout.
 """
 import json, os, sys
 
-SKILLS_DIR = sys.argv[1] if len(sys.argv) > 1 else '/Users/aetherclaude/skills'
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
+from ac_host import HOST
+SKILLS_DIR = sys.argv[1] if len(sys.argv) > 1 else HOST['AC_HOME'] + '/skills'
 
 prompts = []
 for fname in sorted(os.listdir(SKILLS_DIR)):

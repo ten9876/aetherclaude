@@ -3142,7 +3142,7 @@ elif true; then
         # the static analyzer-list builder. The wrapper bypasses that bug
         # by calling Scanner._analyze_prompt directly, so we get YARA threat
         # detection AND prompt_defense advisory hardening findings.
-        PROMPT_SCAN=$("$AC_BIN/scan-prompts-pd.py" "$PROMPTS_JSON" 2>/dev/null)
+        PROMPT_SCAN=$("$AC_SCANNER_VENV/bin/python3" "$AC_BIN/scan-prompts-pd.py" "$PROMPTS_JSON" 2>/dev/null)
         echo "$PROMPT_SCAN" > "$LOGDIR/prompt-scan-latest.json"
         PROMPT_TOTAL=$(echo "$PROMPT_SCAN" | python3 -c "
 import sys, json

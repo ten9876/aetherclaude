@@ -29,7 +29,10 @@ import re
 import sqlite3
 import sys
 
-DEFAULT_DB = os.environ.get('CODEGUARD_EVENTS_DB', '/Users/aetherclaude/data/events.db')
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
+from ac_host import HOST
+DEFAULT_DB = os.environ.get('CODEGUARD_EVENTS_DB', HOST['AC_DATA'] + '/events.db')
 VERDICTS = ('confirmed', 'needs-human', 'false-positive')
 MAX_FINDINGS = 40
 _BLOCK = re.compile(r'```codeguard-verdicts[ \t]*\n(.*?)```', re.S)

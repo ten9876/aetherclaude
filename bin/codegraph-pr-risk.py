@@ -31,9 +31,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codegraph_pr as cp  # noqa: E402
 
-CODEGRAPH_DB = os.environ.get('CODEGRAPH_DB', '/Users/Shared/aetherclaude/data/codegraph.db')
-EVENTS_DB = os.environ.get('EVENTS_DB', '/Users/aetherclaude/data/events.db')
-CACHE = os.environ.get('PR_RISK_CACHE', '/Users/aetherclaude/data/pr-risk-threshold.json')
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
+from ac_host import HOST
+CODEGRAPH_DB = os.environ.get('CODEGRAPH_DB', HOST['AC_GRAPH'] + '/codegraph.db')
+EVENTS_DB = os.environ.get('EVENTS_DB', HOST['AC_DATA'] + '/events.db')
+CACHE = os.environ.get('PR_RISK_CACHE', HOST['AC_DATA'] + '/pr-risk-threshold.json')
 MAX_DEPTH = 3
 HIGH_RISK_BETWEENNESS = 0.005
 WINDOW_DAYS = 30

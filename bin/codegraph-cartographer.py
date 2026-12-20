@@ -27,9 +27,12 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_DB = os.environ.get('CODEGRAPH_DB', '/Users/Shared/aetherclaude/data/codegraph.db')
-DEFAULT_OUT_DIR = '/Users/Shared/aetherclaude/data'
-DEFAULT_AIBOM = '/Users/aetherclaude/logs/aibom-latest.json'
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.realpath(__file__)))
+from ac_host import HOST
+DEFAULT_DB = os.environ.get('CODEGRAPH_DB', HOST['AC_GRAPH'] + '/codegraph.db')
+DEFAULT_OUT_DIR = HOST['AC_GRAPH']
+DEFAULT_AIBOM = HOST['AC_LOGS'] + '/aibom-latest.json'
 
 # CWE family -> overlay categories the Detector should focus on. Keyed by the
 # numeric CWE id (string). 'default' covers anything unmapped (whole overlay).
