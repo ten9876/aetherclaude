@@ -103,7 +103,12 @@ def summarise(name, stage, text=''):
     if not first:
         return {**result, 'state': 'error', 'errors': ['The tests did not finish.']}
     bad, old = failing(first), set(known.get('failing', []))
-    real = {n for n in bad if n in old or second.get(n, ('fail',))[0] == 'fail'}
+    if name.startswith('commit-'):   # every test ran twice
+        if not second:
+            return {**result, 'state': 'error', 'errors': ['The second test run did not finish.']}
+        real, bad = bad & failing(second), bad | failing(second)
+    else:
+        real = {n for n in bad if n in old or second.get(n, ('fail',))[0] == 'fail'}
     result.update(tests=len(first), known=sorted(real & old), flaky=sorted(bad - real))
     if name == 'main':
         return {**result, 'state': 'passed', 'failing': sorted(bad), 'warnings': seen}

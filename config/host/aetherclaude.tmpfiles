@@ -2,6 +2,10 @@
 d /run/aetherclaude 0750 aetherclaude aetherclaude -
 # Logs of finished debug builds are kept for two weeks.
 e /var/lib/ac-check - - - 14d
+# Build folders empty themselves; this removes what a killed build left.
+e /var/lib/ac-scratch - - - 1d
+# Each PR's own compiler cache.
+e /var/lib/ac-cache - - - 7d
 # Debug builds: requests from the agent, main's cache and results, finished results.
 d /srv/aetherclaude/checks 0755 root root -
 d /srv/aetherclaude/checks/in 0755 aetherclaude aetherclaude -
@@ -9,7 +13,9 @@ d /srv/aetherclaude/checks/main 0755 acbuild acbuild -
 d /srv/aetherclaude/checks/base 0755 acbuild acbuild -
 d /srv/aetherclaude/checks/base/shared 0755 acbuild acbuild -
 d /srv/aetherclaude/checks/run 0755 root root -
-d /srv/aetherclaude/checks/run/check 0700 accheck accheck -
 d /srv/aetherclaude/checks/run/main 0700 acbuild acbuild -
 d /srv/aetherclaude/checks/lock 0755 root root -
-f /srv/aetherclaude/checks/lock/build 0666 root root -
+# One file per build that may run at the same time (LANES in debug-build.sh).
+f /srv/aetherclaude/checks/lock/lane-1 0666 root root -
+f /srv/aetherclaude/checks/lock/lane-2 0666 root root -
+f /srv/aetherclaude/checks/lock/lane-3 0666 root root -

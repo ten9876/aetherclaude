@@ -37,9 +37,11 @@ MAX_REQUEST = 8192
 def unit_for(key):
     if key == 'build':
         return 'ac-build.service'
+    if key == 'find-breaks':
+        return 'ac-break-finder.service'
     if re.fullmatch(r'global|(?:issue|pr|disc)-[1-9][0-9]{0,18}', key):
         return f'ac-run@{key}.service'
-    check = re.fullmatch(r'check-((?:issue|pr)-[1-9][0-9]{0,18})', key)
+    check = re.fullmatch(r'check-((?:issue|pr)-[1-9][0-9]{0,18}|commit-[0-9a-f]{40})', key)
     if check:
         return f'ac-check@{check[1]}.service'
     verify = re.fullmatch(r'verify-pr-([1-9][0-9]{0,18})', key)

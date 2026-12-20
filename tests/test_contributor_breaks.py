@@ -4,9 +4,10 @@ Run: python3 tests/test_contributor_breaks.py
 Exits non-zero on any failure with a one-line summary per case.
 
 The invariant under test: a PR is blamed for a red run only when its commit
-is the one commit since the run before. When a commit lands with no run of
-its own (a backlogged queue), its failure first shows on the next commit's
-run; that break is recorded with its range and nobody is penalized.
+is the one commit since the run before, or when break_finder.py has shown that
+the failure starts at its commit. When a commit lands with no run of its own (a
+backlogged queue), its failure first shows on the next commit's run; until the
+cause is shown, that break is recorded with its range and nobody is penalized.
 
 Covers:
   - collect_spans stores the commit count since the previous informative run,

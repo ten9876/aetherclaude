@@ -6,16 +6,28 @@
 #   /srv/build   scratch directory, emptied here
 #   /srv/base    main's compiler cache and test results
 #   /srv/out     receives result.json and the logs
-#   /srv/lock    one build runs at a time
+#   /srv/cache   a PR's or fix's own compiler cache, kept between its builds
+#   /srv/lock    one file per build that may run at the same time
 set -uo pipefail
 NAME="$1"
 BIN="$(cd "$(dirname "$0")" && pwd)"
-JOBS=12
+JOBS=8   # tests at once, and compile jobs if the host's jobserver is missing
+LANES=3
 report() { python3 -I "$BIN/build_report.py" "$@"; }
 say() { echo "[$(date +%T)] $*"; }
 
-exec 9>/srv/lock/build
-flock 9   # what runs from the source gets 9>&-, so it cannot give the lock away
+# What runs from the source gets 9>&-, so it cannot give the lane away.
+take_lane() {
+    local n
+    while :; do
+        for n in $(seq "$LANES"); do
+            exec 9>"/srv/lock/lane-$n"
+            flock -n 9 && return
+        done
+        sleep 2
+    done
+}
+take_lane
 empty() { find "$1" -mindepth 1 -delete; }
 empty /srv/build; empty /srv/out
 trap 'empty /srv/build' EXIT
@@ -30,9 +42,10 @@ SAN="-fsanitize=address,undefined"
 export CFLAGS="$SAN -fno-sanitize-recover=undefined -fno-omit-frame-pointer -gz=zstd -O1"
 export CXXFLAGS="$CFLAGS -D_GLIBCXX_ASSERTIONS" LDFLAGS="$SAN"
 export TMPDIR=/srv/build/tmp HOME=/srv/build/home XDG_RUNTIME_DIR=/srv/build/run
-# Main fills the shared cache. Other builds only read it, and what they compile
-# goes away with the scratch directory.
+# Main fills the shared cache and other builds only read it. What a PR or fix
+# compiles is kept for its own next build, where no other change can reach it.
 export CCACHE_DIR=/srv/build/ccache CCACHE_MAXSIZE=40G
+case "$NAME" in pr-*|issue-*) export CCACHE_DIR=/srv/cache CCACHE_MAXSIZE=8G ;; esac
 if [ "$NAME" = main ]; then
     export CCACHE_REMOTE_STORAGE="file:/srv/base/shared" CCACHE_REMOTE_ONLY=1
 else
@@ -64,9 +77,14 @@ run_tests() { timeout 60m ctest --test-dir out --no-tests=error --timeout 1200 -
     --test-output-size-failed 60000 --test-output-truncation middle "$@" 9>&-; }
 run_tests -j "$JOBS" --output-junit /srv/out/tests.xml >/srv/out/tests.log 2>&1
 say "$NAME: tested"
-# A new failure counts if the test also fails three times on its own.
-again="$(report "$NAME" retry)"
-[ -n "$again" ] && run_tests -R "$again" --repeat until-pass:3 --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
+if [[ "$NAME" = commit-* ]]; then
+    # The question is where a failure starts, so passes are checked twice too.
+    run_tests -j "$JOBS" --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
+else
+    # A new failure counts if the test also fails three times on its own.
+    again="$(report "$NAME" retry)"
+    [ -n "$again" ] && run_tests -R "$again" --repeat until-pass:3 --output-junit /srv/out/again.xml >/srv/out/again.log 2>&1
+fi
 if [ "$NAME" = main ]; then
     cp out/Testing/Temporary/CTestCostData.txt /srv/base/costs
     ccache --trim-dir /srv/base/shared --trim-max-size 40G >/dev/null

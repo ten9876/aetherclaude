@@ -26,7 +26,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import ci_diagnose  # noqa: E402
+import ac_request  # noqa: E402
+import ci_diagnose
 from ac_host import HOST
 
 REPO = 'aethersdr/AetherSDR'
@@ -45,6 +46,7 @@ CORE_TEAM = {c.lower() for c in ('ten9876', 'jensenpat', 'rfoust', 'NF0T', 'nige
 BOTS = {b.lower() for b in ('aethersdr-agent[bot]', 'aethersdr-agent', 'AetherClaude', 'claude',
                             'dependabot[bot]', 'dependabot', 'Copilot', 'copilot-pull-request-reviewer[bot]',
                             'github-actions[bot]')}
+BREAK_SEARCH_AGE = timedelta(days=14)   # older breaks are not searched for their cause
 BREAK_WORKFLOWS = ('ci.yml', 'full-suite.yml')   # run on every push to main
 INFRA_CAUSES = {'disk', 'oom', 'timeout', 'runner', 'cancelled'}
 FILE_FAILURE_CAUSES = {'compile', 'link', 'configure', 'ice'}
@@ -733,6 +735,29 @@ def collect_spans(gh, db):
     db.commit()
 
 
+def break_key(workflow, base, sha):
+    return f'{workflow}:{base}..{sha}'
+
+
+def unexplained_breaks(db):
+    """Recent breaks whose run covers several commits and that no one has
+    looked into yet."""
+    oldest = (datetime.now(timezone.utc) - BREAK_SEARCH_AGE).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return [b for b in score(db)[1] if b.get('range') and not b['checked'] and b['at'] >= oldest]
+
+
+def request_search(db):
+    """Have break_finder.py look for the cause of breaks that need it."""
+    waiting = len(unexplained_breaks(db))
+    if not waiting or sys.platform != 'linux':
+        return
+    try:
+        ac_request.request_job('find-breaks')
+        print(f'{waiting} breaks cover several commits; looking for the cause', file=sys.stderr)
+    except Exception as e:
+        print(f"the search for a break's cause was not started: {e}", file=sys.stderr)
+
+
 def collect(gh, db, since):
     q = urllib.parse.quote
     run_start = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1296,6 +1321,7 @@ def score(db):
                       ' ORDER BY created_at').fetchall()
     pr_of = {k[6:]: v for k, v in db.execute("SELECT name, value FROM state WHERE name LIKE 'pr_of:%'")}
     span = {k[5:]: v for k, v in db.execute("SELECT name, value FROM state WHERE name LIKE 'span:%'")}
+    proofs = {k[8:]: json.loads(v) for k, v in db.execute("SELECT name, value FROM state WHERE name LIKE 'culprit:%'")}
     breaks = []
     for wf in BREAK_WORKFLOWS:
         stretch, open_breaks, seen_green, prev = set(), [], False, None
@@ -1318,10 +1344,15 @@ def score(db):
                      'pr': int(pr_of.get(sha) or 0) or None, 'first': not stretch,
                      'new': sorted(x.split(':', 1)[1] or x for x in new)[:10]}
                 # More than one commit since the run before: any of them could
-                # have done it, so the break is recorded but nobody is blamed.
+                # have done it, so a PR is blamed only once break_finder.py
+                # has shown that the failure starts at its commit.
                 n = span.get(f'{base}..{sha}', '')
                 if n.isdigit() and int(n) > 1:
+                    proof = proofs.get(break_key(wf, base, sha))
                     b['pr'], b['range'] = None, {'from': base, 'commits': int(n)}
+                    b['failures'], b['checked'] = sorted(new), proof is not None
+                    if proof and proof['pr']:
+                        b['pr'], b['range']['culprit'] = proof['pr'], proof['sha']
                 breaks.append(b)
                 open_breaks.append(b)
             stretch |= elems
@@ -1333,8 +1364,9 @@ def score(db):
         it = items.get(('pr', b['pr'])) or {}
         ref = f"pr#{b['pr']}"
         what = ', '.join(b['new'][:3]) + (f" +{len(b['new']) - 3} more" if len(b['new']) > 3 else '')
-        note = (f"{b['workflow'].replace('.yml', '')} red at {b['sha'][:7]}" if b['first']
-                else f"{b['workflow'].replace('.yml', '')} new failure at {b['sha'][:7]} while red") + f": {what}"
+        at = b.get('range', {}).get('culprit', b['sha'])[:7]
+        note = (f"{b['workflow'].replace('.yml', '')} red at {at}" if b['first']
+                else f"{b['workflow'].replace('.yml', '')} new failure at {at} while red") + f": {what}"
         roles = defaultdict(set)
         if it.get('author'):
             roles[it['author']].add('break_author')
@@ -1799,6 +1831,7 @@ def main():
                      if cur else REPO_START)
         collect(gh, db, since)
         print(f'collected since {since}: {gh.calls} API calls, {gh.not_modified} answered 304 (free)', file=sys.stderr)
+        request_search(db)
         db.close()
         made = backup()
         if made:
