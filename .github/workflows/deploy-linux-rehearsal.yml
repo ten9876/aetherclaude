@@ -1,0 +1,48 @@
+name: Rehearse Linux deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-linux
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: >-
+      github.repository == 'ten9876/aetherclaude' &&
+      github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      github.sha == vars.AC_LINUX_REHEARSAL_SHA
+    runs-on: [self-hosted, linux, aethersdr-linux]
+    timeout-minutes: 10
+    steps:
+      - name: Stage the exact main revision and test before activation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = ghrunner
+          test ! -r /var/run/docker.sock
+          test ! -r /home/aetherclaude/.env
+          test ! -r /etc/credstore.encrypted/ac-splunk
+          root="$HOME/rehearsal"
+          mkdir -p "$root/releases"
+          staging=$(mktemp -d "$root/releases/$GITHUB_SHA.XXXXXXXX")
+          git clone --quiet --depth 1 --branch main --single-branch --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/main"
+          test "$(git -C "$RUNNER_TEMP/main" rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/main" archive HEAD | tar -xf - -C "$staging"
+          cd "$staging"
+          bash -n bin/run-agent.sh
+          node --check bin/github-mcp-server.js
+          python3 -B tests/test_webhook_intake.py
+          python3 -B tests/test_trace_correlation.py
+          printf '%s\n' "$GITHUB_SHA" > REVISION
+          ln -s "$staging" "$root/next-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mv -Tf "$root/next-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$root/current"
+          test "$(cat "$root/current/REVISION")" = "$GITHUB_SHA"
+          echo "Staged and verified $GITHUB_SHA"
