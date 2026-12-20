@@ -124,7 +124,7 @@ def describe(result):
         out += ['', 'New compiler warnings:', '', fence + 'text', *result['new_warnings'], fence]
     notes = []
     if result['known']:
-        notes.append(f"{len(result['known'])} tests already fail on main in this setup and are not counted.")
+        notes.append(f"{len(result['known'])} tests fail here that also fail on main, always or at times. They are not counted.")
     if result['flaky']:
         notes.append('Failed once and passed when run alone: ' + ', '.join(result['flaky'][:10]) + '.')
     return '\n'.join(out + ([''] + notes if notes else []))
