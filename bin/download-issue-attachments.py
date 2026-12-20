@@ -1,153 +1,156 @@
 #!/usr/bin/env python3
+"""Download the files attached to a GitHub issue so the agent can read them.
+
+The agent has no web access of its own. This fetches every GitHub-hosted
+attachment named in the issue body and its comments into <dest_dir>, and
+unpacks text files and images from zip archives. It prints one
+"<local_path><TAB><url>" line per file; notes go to stderr.
+
+Image links in issue text redirect to a storage host that the agent's proxy
+does not allow. The API's rendered HTML carries a short-lived signed link to
+the same image on githubusercontent.com, so images are fetched from there.
+The token is sent to api.github.com only, and signed links are never printed.
+
+Usage:  echo "$TOKEN" | download-issue-attachments.py <dest_dir> <owner/repo> <issue>
+
+Exits 0 after a usage check: a missing attachment must not stop a run.
 """
-download-issue-attachments — fetch every GitHub-hosted attachment URL
-referenced in an issue/PR body or comment thread to a local directory
-so Claude (sandboxed; no WebFetch outbound) can Read them via the
-filesystem.
-
-Reads issue/comment text from stdin. For each attachment URL we
-recognize (github.com/user-attachments/, user-images.githubuser
-content.com, the private variant, repo files/raw URLs), downloads
-via curl. Prints `<local_path>\t<url>` pairs to stdout — one per
-successful download — so the caller can compose a "Local attachments"
-section into the skill prompt.
-
-Auth: uses GH_TOKEN / GITHUB_TOKEN env var (orchestrator exports it
-before spawning child processes). Public repos work without it; the
-header just gets sent harmlessly.
-
-Usage:
-    cat issue_body.txt | download-issue-attachments.py <dest_dir>
-
-Exit codes:
-    0  always (failures are reported on stderr, never block the
-       orchestrator — better to proceed without the attachment than
-       to halt the whole pipeline).
-"""
-
-from __future__ import annotations
-
 import hashlib
-import os
-import re
-import subprocess
-import sys
-import urllib.parse
+import html
+import json
 from pathlib import Path
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+import zipfile
 
-# URL shapes GitHub uses for attachments. Order matters for dedup —
-# the first match wins per character position.
-ATTACHMENT_PATTERNS = [
-    # Modern path: drag-and-drop or paste-image attachments under
-    # github.com/user-attachments/<files-or-assets>/<UUID>/<name>
-    r'https?://github\.com/user-attachments/[^\s\)\]"<>]+',
-    # Legacy issue images uploaded by drag-and-drop
-    r'https?://user-images\.githubusercontent\.com/[^\s\)\]"<>]+',
-    # Same content behind a token-gated URL when posted to a private
-    # repo (orchestrator's GH_TOKEN authenticates these)
-    r'https?://private-user-images\.githubusercontent\.com/[^\s\)\]"<>]+',
-    # Files attached to releases or raw blob URLs from this repo
-    r'https?://github\.com/[^\s/]+/[^\s/]+/(?:files|raw)/[^\s\)\]"<>]+',
-]
-
-# Cap so a copy-pasted log explosion doesn't try to download
-# hundreds of files. Practical issue threads top out around 5-10
-# attachments; 25 leaves headroom.
-MAX_ATTACHMENTS = 25
-# Per-file timeout so a slow CDN or 404 doesn't stall a triage run.
-DOWNLOAD_TIMEOUT_S = 60
-
-
-def safe_extension(url: str) -> str:
-    """Pull the extension off a URL path; fall back to .bin. Reject
-    suspicious extensions (anything with a path-traversal char or
-    shell metachar) to keep the local filesystem safe."""
-    path = urllib.parse.urlparse(url).path
-    ext = Path(path).suffix
-    if re.fullmatch(r'\.[a-zA-Z0-9]{1,8}', ext):
-        return ext
-    return '.bin'
+API = 'https://api.github.com'
+END = r'[^\s)\]"<>\x60]+'
+PATTERNS = re.compile('|'.join((
+    rf'https://github\.com/user-attachments/(?:assets|files)/{END}',
+    rf'https://user-images\.githubusercontent\.com/{END}',
+    rf'https://github\.com/[\w.-]+/[\w.-]+/files/{END}')))
+SIGNED = re.compile(r'https://private-user-images\.githubusercontent\.com/[^\s"<>]+')
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+IMAGES = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
+TEXT = {'.log', '.txt', '.json', '.ini', '.cfg', '.conf', '.xml', '.csv', '.md', '.yaml', '.yml'}
+SKIPPED = {'.mp4', '.mov', '.webm'}       # the agent cannot view video
+MAX_FILES = 25
+MAX_BYTES = 25 * 1024 * 1024              # per download, and per unpacked file
+MAX_UNPACKED = 60 * 1024 * 1024           # per archive
+TIMEOUT = 30
+TIME_BUDGET = 180
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print('usage: download-issue-attachments.py <dest_dir>',
-              file=sys.stderr)
-        return 2
-    dest = Path(sys.argv[1])
-    dest.mkdir(parents=True, exist_ok=True)
-    text = sys.stdin.read()
+def note(message):
+    print(f'  attachments: {message}', file=sys.stderr)
 
-    # Dedup URLs across the body + comments concat.
-    seen: set[str] = set()
-    urls: list[str] = []
-    for pat in ATTACHMENT_PATTERNS:
-        for m in re.finditer(pat, text):
-            url = m.group(0).rstrip('.,;:)')
-            if url not in seen:
-                seen.add(url)
-                urls.append(url)
-            if len(urls) >= MAX_ATTACHMENTS:
+
+def read_limited(stream, limit):
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f'larger than {limit} bytes')
+    return data
+
+
+def get(url, headers=None):
+    request = urllib.request.Request(url, headers={'User-Agent': 'aetherclaude', **(headers or {})})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return read_limited(response, MAX_BYTES)
+
+
+def issue_texts(repo, issue, token):
+    """The issue and its comments: [(markdown, rendered html)]."""
+    headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github.full+json'}
+    base = f'{API}/repos/{repo}/issues/{issue}'
+    items = [json.loads(get(base, headers))] + json.loads(get(f'{base}/comments?per_page=100', headers))
+    return [(i.get('body') or '', i.get('body_html') or '') for i in items]
+
+
+def find(texts):
+    """[(url in the text, url to download)], first mention first."""
+    signed = {}
+    for _, rendered in texts:
+        for url in map(html.unescape, SIGNED.findall(rendered)):
+            for uuid in UUID.findall(urllib.parse.urlparse(url).path):
+                signed.setdefault(uuid, url)
+    found = {}
+    for body, _ in texts:
+        for url in PATTERNS.findall(body):
+            url = url.rstrip('.,;:')
+            uuid = UUID.search(url) if '/user-attachments/assets/' in url else None
+            found.setdefault(url, signed.get(uuid.group(), url) if uuid else url)
+    return list(found.items())
+
+
+def extension(url):
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    return ext if re.fullmatch(r'\.[a-z0-9]{1,8}', ext) else '.bin'
+
+
+def unpack(archive, dest):
+    """Text files and images from a zip, flattened into dest under safe names."""
+    files, total = [], 0
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = re.sub(r'[^\w.-]', '_', info.filename.replace('\\', '/').split('/')[-1]).lstrip('.')
+            if info.is_dir() or Path(name).suffix.lower() not in TEXT | IMAGES:
+                continue
+            if len(files) >= MAX_FILES:
+                note(f'{archive.name}: only the first {MAX_FILES} files were unpacked')
                 break
-        if len(urls) >= MAX_ATTACHMENTS:
-            break
-    if not urls:
-        # No attachments to fetch — exit silently. Caller checks the
-        # stdout output for an empty list.
-        return 0
-
-    token = (os.environ.get('GH_TOKEN')
-             or os.environ.get('GITHUB_TOKEN', '')).strip()
-
-    for url in urls:
-        # Hash URL → filename so colliding basenames (image.png from
-        # multiple comments) don't overwrite each other. 8 hex chars
-        # is collision-safe at this scale.
-        h = hashlib.sha1(url.encode()).hexdigest()[:8]
-        ext = safe_extension(url)
-        local = dest / f'attachment-{h}{ext}'
-
-        # Skip if cached from a prior pass on the same issue.
-        if local.exists() and local.stat().st_size > 0:
-            print(f'{local}\t{url}')
-            print(f'  cached: {local.name} <- {url}', file=sys.stderr)
-            continue
-
-        curl_args = ['curl', '-fsSL', '--max-time', str(DOWNLOAD_TIMEOUT_S),
-                     '-o', str(local)]
-        # Only attach the token to *.github.com / *.githubusercontent.com
-        # so we don't accidentally leak it to a redirected third-party
-        # CDN (rare but possible).
-        host = urllib.parse.urlparse(url).netloc
-        if token and (host.endswith('github.com')
-                      or host.endswith('githubusercontent.com')):
-            curl_args.extend(['-H', f'Authorization: Bearer {token}'])
-        curl_args.append(url)
-
-        try:
-            subprocess.run(curl_args, check=True,
-                           timeout=DOWNLOAD_TIMEOUT_S + 5,
-                           capture_output=True)
-            size = local.stat().st_size
-            print(f'{local}\t{url}')
-            print(f'  ok: {local.name} ({size} bytes) <- {url}',
-                  file=sys.stderr)
-        except subprocess.CalledProcessError as e:
-            # curl exit 22 = HTTP 4xx; 28 = timeout; etc.
-            print(f'  fail (curl exit {e.returncode}): {url}',
-                  file=sys.stderr)
-            # Best-effort cleanup: curl may have written a 0-byte
-            # file on failure depending on -f / -o ordering.
             try:
-                if local.exists() and local.stat().st_size == 0:
-                    local.unlink()
-            except OSError:
-                pass
-        except subprocess.TimeoutExpired:
-            print(f'  fail (timeout): {url}', file=sys.stderr)
+                with z.open(info) as member:
+                    data = read_limited(member, min(MAX_BYTES, MAX_UNPACKED - total))
+                dest.mkdir(exist_ok=True)
+                path = dest / name
+                if path.exists():
+                    path = dest / f'{len(files)}-{name}'
+                path.write_bytes(data)
+            except Exception as e:
+                note(f'{archive.name}: skipped {name[:80]} ({e})')
+                continue
+            total += len(data)
+            files.append(path)
+    return files
 
+
+def main(argv):
+    if len(argv) != 4 or not re.fullmatch(r'[\w.-]+/[\w.-]+', argv[2]) or not argv[3].isdecimal():
+        print('usage: download-issue-attachments.py <dest_dir> <owner/repo> <issue>', file=sys.stderr)
+        return 2
+    dest, token, start = Path(argv[1]), sys.stdin.readline().strip(), time.monotonic()
+    try:
+        links = find(issue_texts(argv[2], argv[3], token))
+    except Exception as e:
+        note(f'could not read issue #{argv[3]}: {e}')
+        return 0
+    if len(links) > MAX_FILES:
+        note(f'{len(links)} attachments; fetching the first {MAX_FILES}')
+    for url, source in links[:MAX_FILES]:
+        ext = extension(source)
+        if ext in SKIPPED:
+            note(f'skipped video {url}')
+            continue
+        if time.monotonic() - start > TIME_BUDGET:
+            note('out of time; the remaining attachments were not fetched')
+            break
+        path = dest / f'attachment-{hashlib.sha256(url.encode()).hexdigest()[:8]}{ext}'
+        try:
+            data = get(source)
+            dest.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            files = unpack(path, path.with_suffix('')) if ext == '.zip' else []
+        except Exception as e:
+            note(f'failed {url}: {e}')
+            continue
+        for f in files or [path]:
+            print(f'{f}\t{url}')
+        note(f'ok {path.name} ({len(data)} bytes, {len(files)} unpacked) <- {url}')
     return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv))
