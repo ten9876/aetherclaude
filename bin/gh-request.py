@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitHub API helper — credentials via stdin, never in process args.
 Usage: echo TOKEN | gh-request.py METHOD ENDPOINT [BODY_FILE]"""
-import sys, io, json, urllib.request, os, datetime
+import sys, io, json, time, urllib.error, urllib.request, os, datetime
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from ac_host import HOST
@@ -24,10 +24,29 @@ if body_file and os.path.exists(body_file):
     data = open(body_file, "rb").read()
     headers["Content-Type"] = "application/json"
 
+# A read is tried again after a dropped connection or a gateway error; a write
+# never is, since it may have taken effect.
+RETRY_WAITS = (2, 5) if method == "GET" else ()
+
+
+def fetch():
+    for wait in (*RETRY_WAITS, None):
+        try:
+            req = urllib.request.Request(f"https://api.github.com{endpoint}", data=data, headers=headers, method=method)
+            return opener.open(req, timeout=30).read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if wait is None or e.code not in (502, 503, 504):
+                raise
+            print(f"{method} {endpoint}: HTTP {e.code}, trying again in {wait} s", file=sys.stderr)
+        except (urllib.error.URLError, OSError) as e:
+            if wait is None:
+                raise
+            print(f"{method} {endpoint}: {e}, trying again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+
+
 try:
-    req = urllib.request.Request(f"https://api.github.com{endpoint}", data=data, headers=headers, method=method)
-    resp = opener.open(req, timeout=30)
-    result = resp.read().decode("utf-8", errors="replace")
+    result = fetch()
     print(result)
     try:
         audit = json.dumps({"timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(), "operation": f"{method} {endpoint}", "args": [], "result": result[:200]})
