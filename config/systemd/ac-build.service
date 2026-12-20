@@ -10,8 +10,8 @@ Group=acbuild
 WorkingDirectory=/srv/aetherclaude/build
 BindReadOnlyPaths=/srv/aetherclaude/workspace/AetherSDR:/src
 Environment=CCACHE_DIR=/srv/aetherclaude/build/ccache
-Environment=CCACHE_MAXSIZE=20G
-Environment=CMAKE_BUILD_PARALLEL_LEVEL=6
+Environment=CCACHE_MAXSIZE=40G
+Environment=CMAKE_BUILD_PARALLEL_LEVEL=12
 Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src
 ExecStart=/usr/bin/cmake -S /src -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 ExecStart=/usr/bin/cmake --build out --target AetherSDR
