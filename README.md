@@ -170,8 +170,10 @@ python3 -I /usr/local/lib/aetherclaude/ac-deploy.py --dry-run   # as root: plan 
 
 New units are installed but not enabled.
 
-The dashboard's Batch Triage button needs a PIN, set on the host with
-`sudo python3 -I /usr/local/lib/aetherclaude/dispatch.py --set-pin`.
+The dashboard's Batch Triage button needs a passkey. Choose **Add a passkey** in
+its dialog, then approve the code it shows on the host with
+`sudo python3 -I /usr/local/lib/aetherclaude/dispatch.py --approve-passkey`.
+`--remove-passkeys` removes them all.
 
 DefenseClaw's terminal dashboard, for viewing only:
 `ssh -t <host> sudo /srv/aetherclaude/repo/bin/operator-tui.sh`.

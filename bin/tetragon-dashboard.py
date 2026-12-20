@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 # ── .env loader — required so launchd children see WEBHOOK_SECRET etc. ──
-import os as _os
+import base64, os as _os
 _env_path = _os.path.expanduser('~/.env')
 if _os.path.exists(_env_path):
     with open(_env_path) as _f:
@@ -4221,39 +4221,52 @@ def deploy_watch():
         time.sleep(DEPLOY_CHECK_SECS)
 
 # ── Batch triage button ─────────────────────────────────────────────────
-# The PIN is checked by the dispatcher, not here. One attempt is in flight at
-# a time, so guesses never use up the dispatcher's connections, which webhook
-# jobs share.
-BATCH_TRIAGE_REPLIES = {
+# The dispatcher checks passkeys, not this process; see bin/dispatch.py. One
+# passkey message is in flight at a time, so a flood never uses up the
+# dispatcher's connections, which webhook jobs share.
+PASSKEY_REPLIES = {
     'queued': (202, 'Batch triage started.'),
     'running': (409, 'A batch triage is already running.'),
-    'wrong-pin': (403, 'Wrong PIN.'),
-    'locked': (429, 'Too many wrong PINs. Try again in 15 minutes.'),
-    'no-pin': (503, 'No PIN has been set on the host yet.'),
+    'refused': (403, 'The host did not accept this passkey. It may not be approved yet.'),
+    'full': (429, 'Too many passkeys are waiting for approval. Try again in 15 minutes.'),
 }
-_batch_triage_attempt = threading.Lock()
+PASSKEY_REQUESTS = {
+    '/api/passkey-challenge': ('passkey-challenge', ()),
+    '/api/passkey-register': ('passkey-register', ('id', 'key', 'client', 'auth')),
+    '/api/batch-triage': ('batch-triage', ('id', 'signature', 'client', 'auth')),
+}
+_passkey_attempt = threading.Lock()
 
-def start_batch_triage(body):
-    """(status, message) for a POST to /api/batch-triage."""
+def passkey_request(path, body):
+    """(status, reply object) for a POST to one of PASSKEY_REQUESTS."""
+    job, fields = PASSKEY_REQUESTS[path]
     try:
-        pin = json.loads(body)['pin']
-        valid = isinstance(pin, str) and re.fullmatch(r'[0-9]{6,12}', pin)
+        sent = json.loads(body)
+        msg = {f: sent[f] for f in fields}
+        valid = all(isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,2000}', v) for v in msg.values())
     except (ValueError, KeyError, TypeError):
         valid = False
     if not valid:
-        return 400, 'The PIN is 6 to 12 digits.'
+        return 400, {'message': 'Malformed passkey message.'}
     if not LINUX:
-        return 501, 'Batch triage can only be started from here on the Linux host.'
-    if not _batch_triage_attempt.acquire(blocking=False):
-        return 429, 'Another attempt is being checked. Try again.'
+        return 501, {'message': 'Batch triage can only be started from here on the Linux host.'}
+    if not _passkey_attempt.acquire(blocking=False):
+        return 429, {'message': 'Another attempt is being checked. Try again.'}
     try:
         from ac_request import send
-        return BATCH_TRIAGE_REPLIES.get(send(f'batch-triage {pin}'), (503, 'The job dispatcher refused the request.'))
+        payload = base64.urlsafe_b64encode(json.dumps(msg).encode()).rstrip(b'=').decode()
+        word, *rest = send(f'{job} {payload}' if fields else job).split(' ')
+        if word == 'challenge' and rest:
+            return 200, {'challenge': rest[0], 'ids': rest[1:]}
+        if word == 'code' and rest:
+            return 200, {'code': rest[0]}
+        status, message = PASSKEY_REPLIES.get(word, (503, 'The job dispatcher refused the request.'))
+        return status, {'message': message}
     except Exception as e:
-        _log_exc('batch_triage', e)
-        return 503, 'The job dispatcher did not answer.'
+        _log_exc('passkey', e)
+        return 503, {'message': 'The job dispatcher did not answer.'}
     finally:
-        _batch_triage_attempt.release()
+        _passkey_attempt.release()
 
 def _origin_errors(lines):
     return sum(1 for l in lines if _ORIGIN_ERROR in l and _ORIGIN_SELF in l)
@@ -8148,23 +8161,41 @@ document.getElementById('eval-panel').innerHTML=h;
 let lastData={};
 function storeData(d){lastData=d}
 function closeModal(){document.getElementById('modal').classList.remove('show')}
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+const unb64u=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+async function passkeyPost(path,body){
+const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+return r.json();
+}
+async function startBatchTriage(say){
+const c=await passkeyPost('/api/passkey-challenge',{});
+if(!c.challenge)return say(c.message);
+if(!c.ids.length)return say('No passkey has been approved yet. Add one first.');
+const k=await navigator.credentials.get({publicKey:{challenge:unb64u(c.challenge),rpId:location.hostname,userVerification:'required',timeout:120000,allowCredentials:c.ids.map(id=>({type:'public-key',id:unb64u(id)}))}});
+say('Checking…');
+say((await passkeyPost('/api/batch-triage',{id:b64u(k.rawId),signature:b64u(k.response.signature),client:b64u(k.response.clientDataJSON),auth:b64u(k.response.authenticatorData)})).message);
+}
+async function addPasskey(say){
+const c=await passkeyPost('/api/passkey-challenge',{});
+if(!c.challenge)return say(c.message);
+const k=await navigator.credentials.create({publicKey:{challenge:unb64u(c.challenge),rp:{id:location.hostname,name:'AetherClaude dashboard'},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'operator',displayName:'AetherClaude operator'},pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-257}],authenticatorSelection:{residentKey:'preferred',userVerification:'required'},excludeCredentials:c.ids.map(id=>({type:'public-key',id:unb64u(id)})),timeout:120000}});
+const r=await passkeyPost('/api/passkey-register',{id:b64u(k.rawId),key:b64u(k.response.getPublicKey()),client:b64u(k.response.clientDataJSON),auth:b64u(k.response.getAuthenticatorData())});
+say(r.code?'Passkey created. Approve it on the host within 15 minutes with this code: '+r.code:r.message);
+}
 function showBatchTriage(){
 document.getElementById('modal-title').textContent='Batch Triage';
 document.getElementById('modal-body').innerHTML='<p style="color:#8598b4;margin-bottom:12px">Triages every open issue that has no triage label yet. It posts public comments on GitHub and can close issues that have no usable detail.</p>'+
-'<form id="bt-form" style="display:flex;gap:8px;align-items:center"><label for="bt-pin">PIN</label>'+
-'<input id="bt-pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6,12}" maxlength="12" required style="background:var(--bg);border:1px solid var(--line-hi);color:var(--ink-soft);border-radius:6px;padding:5px 8px;width:130px">'+
-'<button class="fbtn" id="bt-go" type="submit">Start batch triage</button></form><p id="bt-msg" role="status" style="margin-top:12px;min-height:1.2em"></p>';
+'<button class="fbtn" id="bt-go">Start with passkey</button> <button class="fbtn" id="bt-add">Add a passkey</button><p id="bt-msg" role="status" style="margin-top:12px;min-height:1.2em"></p>';
 document.getElementById('modal').classList.add('show');
-const pin=document.getElementById('bt-pin'),go=document.getElementById('bt-go'),msg=document.getElementById('bt-msg');
-pin.focus();
-document.getElementById('bt-form').addEventListener('submit',async ev=>{
-ev.preventDefault();go.disabled=true;msg.textContent='Checking…';
-try{
-const r=await fetch('/api/batch-triage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:pin.value})});
-msg.textContent=(await r.json()).message;
-}catch(e){msg.textContent='No answer from the dashboard. Check whether a batch started before trying again.'}
-pin.value='';go.disabled=false;
-});
+const go=document.getElementById('bt-go'),add=document.getElementById('bt-add'),msg=document.getElementById('bt-msg');
+const run=f=>async()=>{
+go.disabled=add.disabled=true;msg.textContent='Waiting for your passkey…';
+try{await f(t=>{msg.textContent=t})}
+catch(e){msg.textContent=e.name==='NotAllowedError'?'The passkey request was cancelled or timed out.':e.name==='InvalidStateError'?'This device already has an approved passkey.':'It failed: '+e.message}
+go.disabled=add.disabled=false;
+};
+go.onclick=run(startBatchTriage);add.onclick=run(addPasskey);
+if(!window.PublicKeyCredential){go.disabled=add.disabled=true;msg.textContent='This browser does not support passkeys.'}
 }
 function showMcpScan(){
 const r=lastData.rings||{};
@@ -14092,20 +14123,20 @@ a{{color:#0a6aba}}
                 self._send_json({'issues':[],'total':0,'error':str(ex)})
         else:self.send_response(404);self.end_headers()
     def do_POST(self):
-        if self.path == '/api/batch-triage':
+        if self.path in PASSKEY_REQUESTS:
             length = self.headers.get('Content-Length', '')
             if not (self.headers.get('Content-Type') or '').startswith('application/json'):
-                status, message = 415, 'Send JSON.'
-            elif not re.fullmatch(r'[0-9]{1,3}', length):
-                status, message = 413, 'Request too large.'
+                status, reply = 415, {'message': 'Send JSON.'}
+            elif not re.fullmatch(r'[0-9]{1,4}', length) or int(length) > 5000:
+                status, reply = 413, {'message': 'Request too large.'}
             else:
-                status, message = start_batch_triage(self.rfile.read(int(length)))
+                status, reply = passkey_request(self.path, self.rfile.read(int(length)))
             if status == 202:
                 with lock:
                     append_event({'time': now_utc_iso(), 'type': 'WEBHOOK', 'uid': 0, 'binary': 'trigger',
                                   'args': 'Batch triage started from the dashboard', 'policy': '',
                                   'is_agent': True, 'source': 'webhook'})
-            self._send_body(json.dumps({'message': message}).encode(), 'application/json', status)
+            self._send_body(json.dumps(reply).encode(), 'application/json', status)
         elif self.path == '/api/ingest':
             # Accept events from PI and PIII
             import hmac, hashlib
