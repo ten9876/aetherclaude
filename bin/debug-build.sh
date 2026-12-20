@@ -53,9 +53,15 @@ else
 fi
 ccache --zero-stats >/dev/null
 
+# AetherSDR's Debug build asks for -g3. Reports need only functions and lines,
+# and -g1 compiles in a third less time. It has to come after the project's flags.
+RULES=()
+for lang in C CXX; do
+    RULES+=("-DCMAKE_${lang}_COMPILE_OBJECT=<CMAKE_${lang}_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -g1 -o <OBJECT> -c <SOURCE>")
+done
 # cmake reads CMAKE_GENERATOR; the launchers must be arguments for the vendored
 # sub-builds to see them too.
-timeout 15m cmake -S src -B out -G Ninja -DCMAKE_BUILD_TYPE=Debug -DAETHER_SHARED_CORE=ON \
+timeout 15m cmake -S src -B out -G Ninja -DCMAKE_BUILD_TYPE=Debug -DAETHER_SHARED_CORE=ON "${RULES[@]}" \
     -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache >/srv/out/configure.log 2>&1 9>&- \
     || { report "$NAME" configure; exit 1; }
 say "$NAME: configured"

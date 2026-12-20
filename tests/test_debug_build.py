@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -356,6 +357,18 @@ class Wiring(unittest.TestCase):
                      'BindReadOnlyPaths=/srv/aetherclaude/checks/base:/srv/base'):
             self.assertIn(line, unit)
         self.assertFalse([l for l in unit if l.startswith('BindPaths') and '/base' in l])
+
+    @unittest.skipUnless(shutil.which('cmake') and shutil.which('ninja') and shutil.which('cc'), 'needs cmake, ninja and a compiler')
+    def test_the_lighter_debug_level_wins(self):
+        script = (ROOT / 'bin/debug-build.sh').read_text()
+        rules = script[script.index('RULES=()'):script.index('done\n', script.index('RULES=()')) + 5]
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.25)\nproject(t C)\nadd_library(t STATIC t.c)\n'
+                                                 'target_compile_options(t PRIVATE -g3)\n')
+            Path(d, 't.c').write_text('int t;\n')
+            subprocess.run(['bash', '-c', rules + 'cmake -S . -B out -G Ninja -DCMAKE_BUILD_TYPE=Debug "${RULES[@]}"'], cwd=d, check=True, capture_output=True)
+            built = subprocess.run(['ninja', '-C', 'out', '-v'], cwd=d, check=True, capture_output=True, text=True).stdout
+        self.assertEqual(re.findall(r' -g(\d)', built), ['3', '1'])
 
     def test_builds_take_separate_lanes(self):
         script = (ROOT / 'bin/debug-build.sh').read_text()
