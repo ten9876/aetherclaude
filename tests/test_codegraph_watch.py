@@ -33,6 +33,7 @@ def check(name, cond, detail=''):
 def main():
     p = td._codegraph_problem
     print('codegraph watch')
+    check('missing refresh job', p({'loaded': False}, 'aaa', 'aaa', OLD, NOW)[0] == 'unavailable')
     check('at HEAD: fine even if old', p(OK_JOB, 'aaa', 'aaa', OLD, NOW) is None)
     check('behind HEAD but fresh and last run ok: fine', p(OK_JOB, 'aaa', 'bbb', FRESH, NOW) is None)
     r = p(OK_JOB, 'aaa11111', 'bbb22222', OLD, NOW)

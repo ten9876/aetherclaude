@@ -3,19 +3,17 @@
 Install the codegraph blast-radius PreToolUse hook + MCP server into
 the orchestrator's Claude config. Idempotent; safe to re-run.
 
-Touches two files (with timestamped backups in /tmp):
-  /Users/aetherclaude/.claude/settings.json
+Touches two files (with private backups beside the originals):
+  ~/.claude/settings.json
     + Adds a PreToolUse hook for Edit|Write|MultiEdit|NotebookEdit
       that runs codegraph-blast-radius-hook.py before any code edit.
       The existing DefenseClaw observability hook stays in place.
 
-  /Users/aetherclaude/.claude/mcp-servers.json
+  ~/.claude/mcp-servers.json
     + Adds a "codegraph" MCP server entry so Claude can also call
       the impact/get_neighbors/search_symbols tools directly.
 
-Run as root (or via `sudo -u aetherclaude`) so the writes land with
-correct ownership. The hook + server scripts must already exist at
-/Users/Shared/aetherclaude/bin/.
+Run as aetherclaude after installing the hook and server in AC_ROOT/bin.
 """
 
 from __future__ import annotations
@@ -24,12 +22,15 @@ import json
 import os
 import shutil
 import sys
-import time
+import tempfile
 
-SETTINGS_PATH = '/Users/aetherclaude/.claude/settings.json'
-MCP_PATH = '/Users/aetherclaude/.claude/mcp-servers.json'
-HOOK_CMD = '/Users/Shared/aetherclaude/bin/codegraph-blast-radius-hook.py'
-MCP_CMD = '/Users/Shared/aetherclaude/bin/codegraph-mcp.py'
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
+SETTINGS_PATH = f'{HOST["AC_HOME"]}/.claude/settings.json'
+MCP_PATH = f'{HOST["AC_HOME"]}/.claude/mcp-servers.json'
+HOOK_CMD = f'{HOST["AC_ROOT"]}/bin/codegraph-blast-radius-hook.py'
+MCP_CMD = f'{HOST["AC_ROOT"]}/bin/codegraph-mcp.py'
 
 PRE_TOOL_HOOK_ENTRY = {
     'matcher': 'Edit|Write|MultiEdit|NotebookEdit',
@@ -51,10 +52,11 @@ MCP_SERVER_ENTRY = {
 def backup(path: str) -> str:
     """Snapshot a config file before mutating it. The orchestrator
     relies on these JSONs; a botched merge would brick the next run."""
-    ts = time.strftime('%Y%m%dT%H%M%S')
-    bak = f'/tmp/{os.path.basename(path)}.bak-{ts}'
-    shutil.copy2(path, bak)
-    return bak
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False,
+                                     prefix=os.path.basename(path) + '.bak-') as out:
+        with open(path, 'rb') as src:
+            shutil.copyfileobj(src, out)
+        return out.name
 
 
 def load_json(path: str) -> dict:
@@ -65,11 +67,13 @@ def load_json(path: str) -> dict:
 def save_json(path: str, data: dict) -> None:
     """Write JSON atomically (tmp + rename) so a crash mid-write
     doesn't leave a half-formed config that breaks the orchestrator."""
-    tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
+    with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(path), delete=False) as f:
         json.dump(data, f, indent=2)
         f.write('\n')
-    os.replace(tmp, path)
+        if os.geteuid() == 0:
+            st = os.stat(path if os.path.exists(path) else os.path.dirname(path))
+            os.fchown(f.fileno(), st.st_uid, st.st_gid)
+    os.replace(f.name, path)
 
 
 def add_pretool_hook(settings: dict) -> bool:
@@ -134,7 +138,7 @@ def main():
     for p in (HOOK_CMD, MCP_CMD):
         if not os.path.exists(p):
             print(f'ERROR: {p} not found — run `git pull` in '
-                  '/Users/Shared/aetherclaude first', file=sys.stderr)
+                  f'{HOST["AC_ROOT"]} first', file=sys.stderr)
             sys.exit(2)
     install_settings()
     install_mcp()

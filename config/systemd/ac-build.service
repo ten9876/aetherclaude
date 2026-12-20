@@ -1,0 +1,32 @@
+[Unit]
+Description=Build AetherSDR with Ninja and ccache
+RequiresMountsFor=/srv/aetherclaude
+
+[Service]
+Type=oneshot
+Slice=ac-build.slice
+User=acbuild
+Group=acbuild
+WorkingDirectory=/srv/aetherclaude/build
+BindReadOnlyPaths=/srv/aetherclaude/workspace/AetherSDR:/src
+Environment=CCACHE_DIR=/srv/aetherclaude/build/ccache
+Environment=CCACHE_MAXSIZE=20G
+Environment=CMAKE_BUILD_PARALLEL_LEVEL=6
+Environment=GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src
+ExecStart=/usr/bin/cmake -S /src -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+ExecStart=/usr/bin/cmake --build out --target AetherSDR
+ExecStart=/usr/bin/ccache --show-stats
+Nice=10
+TimeoutStartSec=90min
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/aetherclaude/build
+InaccessiblePaths=/srv/aetherclaude/data /srv/aetherclaude/state /srv/aetherclaude/logs
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

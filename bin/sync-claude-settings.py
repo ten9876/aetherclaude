@@ -32,8 +32,10 @@ import shutil
 import sys
 import tempfile
 
-DEFAULT_SETTINGS = '/Users/aetherclaude/.claude/settings.json'
-DEFAULT_DENY_LIST = '/Users/Shared/aetherclaude/config/claude/deny-tools.json'
+from ac_host import HOST
+
+DEFAULT_SETTINGS = os.path.join(HOST['AC_HOME'], '.claude/settings.json')
+DEFAULT_DENY_LIST = os.path.join(HOST['AC_ROOT'], 'config/claude/deny-tools.json')
 PINNED = {'syncClaudeAiPlugins': False, 'syncClaudeAiSkills': False}
 
 
@@ -45,7 +47,13 @@ def main():
     args = ap.parse_args()
 
     with open(args.deny_list) as f:
-        desired = json.load(f)['deny']
+        # Keep Claude's extra leading slash on absolute Read/Edit patterns.
+        desired = [rule.replace('/Users/aetherclaude/', HOST['AC_HOME'] + '/')
+                   for rule in json.load(f)['deny']]
+
+    if HOST['AC_HOME'].startswith('/home/'):
+        for path in ('.connector-state/**', '.defenseclaw/**'):
+            desired.extend(f'{tool}(/{HOST["AC_HOME"]}/{path})' for tool in ('Read', 'Edit'))
 
     try:
         with open(args.settings) as f:

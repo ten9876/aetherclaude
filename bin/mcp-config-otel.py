@@ -16,11 +16,14 @@ import os
 import sys
 import tempfile
 
-MCP_PATH = os.environ.get('AETHERCLAUDE_MCP_CONFIG', '/Users/aetherclaude/.claude/mcp-servers.json')
-NODE_OTEL = os.environ.get('AETHERCLAUDE_NODE_OTEL', '/Users/Shared/aetherclaude/node-otel/node_modules')
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
+MCP_PATH = os.environ.get('AETHERCLAUDE_MCP_CONFIG', f'{HOST["AC_HOME"]}/.claude/mcp-servers.json')
+NODE_OTEL = os.environ.get('AETHERCLAUDE_NODE_OTEL', f'{HOST["AC_ROOT"]}/node-otel/node_modules')
 SERVER_NAME = 'aetherclaude-github'
-SERVER_JS = '/Users/aetherclaude/bin/github-mcp-server.js'
-PRELOAD_JS = '/Users/aetherclaude/bin/mcp-otel-preload.js'
+SERVER_JS = f'{HOST["AC_BIN"]}/github-mcp-server.js'
+PRELOAD_JS = f'{HOST["AC_BIN"]}/mcp-otel-preload.js'
 
 OTEL_ENV = {
     'NODE_PATH': NODE_OTEL,
@@ -43,6 +46,7 @@ def installed():
 
 def desired_entry(entry, on):
     entry = dict(entry)
+    entry['command'] = HOST['TOOL_NODE']
     entry['args'] = (['--require', PRELOAD_JS] if on else []) + [SERVER_JS]
     env = {k: v for k, v in (entry.get('env') or {}).items() if k not in OTEL_ENV}
     if on:

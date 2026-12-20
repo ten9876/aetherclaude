@@ -1,14 +1,17 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # AetherClaude Agent Orchestrator v2 (Multi-Skill)
 # Processes issues, reviews PRs, triages stale issues, welcomes contributors,
 # answers discussions, explains CI failures, detects duplicates.
 
 set -euo pipefail
 
-export PATH="/Users/aetherclaude/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export HOME="/Users/aetherclaude"
-
-source /Users/aetherclaude/.env
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
+if (( BASH_VERSINFO[0] < 4 )); then
+    exec "$TOOL_BASH" "$0" "$@"
+fi
+export HOME="$AC_HOME"
+export PATH="$AC_BIN:${TOOL_BASH%/*}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+source "$AC_HOME/.env"
 
 # Lock key — passed as argv[1] by the dashboard's /webhook handler. The
 # webhook computes "issue-N" / "pr-N" / "disc-N" / "global" from the
@@ -18,15 +21,15 @@ source /Users/aetherclaude/.env
 # lockfile.
 LOCK_KEY="${1:-}"
 if [ -z "$LOCK_KEY" ]; then
-    echo "$(date "+%Y-%m-%dT%H:%M:%S") No lock_key argv — webhook-only policy, exiting" >> "/Users/aetherclaude/logs/orchestrator.log" 2>/dev/null
+    echo "$(date "+%Y-%m-%dT%H:%M:%S") No lock_key argv — webhook-only policy, exiting" >> "$AC_LOGS/orchestrator.log" 2>/dev/null
     exit 0
 fi
 
 # Per-key state files. The dashboard /webhook handler writes trace-id
 # and trigger-event before spawning us; we read+delete them.
-TRACE_FILE="/Users/aetherclaude/state/trace-id.${LOCK_KEY}"
+TRACE_FILE="$AC_STATE/trace-id.${LOCK_KEY}"
 if [ ! -f "$TRACE_FILE" ]; then
-    echo "$(date "+%Y-%m-%dT%H:%M:%S") No trace-id state file for ${LOCK_KEY}, exiting" >> "/Users/aetherclaude/logs/orchestrator.log" 2>/dev/null
+    echo "$(date "+%Y-%m-%dT%H:%M:%S") No trace-id state file for ${LOCK_KEY}, exiting" >> "$AC_LOGS/orchestrator.log" 2>/dev/null
     exit 0
 fi
 AETHER_TRACE_ID="$(cat "$TRACE_FILE")"
@@ -37,11 +40,12 @@ export AETHER_TRACE_ID
 # fan-out to /defenseclaw-webhook arrives already correlated.
 export DEFENSECLAW_RUN_ID="$AETHER_TRACE_ID"
 
-WORKSPACE="/Users/aetherclaude/workspace/AetherSDR"
-LOGDIR="/Users/aetherclaude/logs"
-PROMPTDIR="/Users/aetherclaude/prompts"
-STATE_FILE="/Users/aetherclaude/state/last-poll.json"
-LOCKFILE="/tmp/aetherclaude-${LOCK_KEY}.lock"
+WORKSPACE="$AC_WORKSPACE"
+LOGDIR="$AC_LOGS"
+PROMPTDIR="$AC_HOME/prompts"
+STATE_FILE="$AC_STATE/last-poll.json"
+IMPLEMENT_LOCK_DIR="${IMPLEMENT_LOCK_DIR:-$AC_RUN}"
+LOCKFILE="$AC_RUN/aetherclaude-${LOCK_KEY}.lock"
 REPO="aethersdr/AetherSDR"
 # Label for PRs whose codegraph blast radius is in the top quartile.
 BLAST_LABEL="high-blast-radius"
@@ -65,13 +69,13 @@ echo $$ > "$LOCKFILE"
 # (otherwise each webhook of a burst would mint its own trace_id, but only
 # the FIRST one's orchestrator instance actually runs — the others bounce
 # off this lockfile, leaving their traces empty of orchestrator activity).
-ACTIVE_TRACE_FILE="/Users/aetherclaude/state/active-trace-id.${LOCK_KEY}"
+ACTIVE_TRACE_FILE="$AC_STATE/active-trace-id.${LOCK_KEY}"
 echo "$AETHER_TRACE_ID" > "$ACTIVE_TRACE_FILE"
 
 # OpenTelemetry: this run is one trace in Splunk APM (root span per run, a span
 # per skill and step; claude -p and its DefenseClaw hooks nest underneath via
 # TRACEPARENT). Without the helper, the wrappers degrade to plain calls.
-if ! source /Users/aetherclaude/bin/otel-spans.sh 2>/dev/null; then
+if ! source "$AC_BIN/otel-spans.sh" 2>/dev/null; then
     otel_step() { shift; "$@"; }
     otel_run_begin() { :; }
     otel_run_end() { :; }
@@ -93,10 +97,10 @@ trap '
     # can find the failure point on the next occurrence.
     if [ "$rc" -ne 0 ] && [ -n "${AETHER_TRACE_ID:-}" ]; then
         echo "$(date "+%Y-%m-%dT%H:%M:%S") [${AETHER_TRACE_ID:0:8}] FATAL: orchestrator exited rc=$rc (set -e?); last-touched LOCK_KEY=${LOCK_KEY:-?}" \
-            >> "/Users/aetherclaude/logs/orchestrator.log" 2>/dev/null
+            >> "$AC_LOGS/orchestrator.log" 2>/dev/null
     fi
     rm -f "$LOCKFILE" "$ACTIVE_TRACE_FILE"
-    for _f in /tmp/aetherclaude-implement-*.lock; do
+    for _f in "$IMPLEMENT_LOCK_DIR"/aetherclaude-implement-*.lock; do
         [ "$(cat "$_f" 2>/dev/null)" = "$$" ] && rm -f "$_f"
     done
 ' EXIT
@@ -117,13 +121,13 @@ set_state() {
 }
 
 # --- Issue Actions DB ---
-ACTIONS_DB="/Users/aetherclaude/data/issue-actions.db"
+ACTIONS_DB="$AC_DATA/issue-actions.db"
 RUN_ID="$(date "+%Y-%m-%dT%H:%M:%S")"
 
 init_actions_db() {
-    python3 - <<'PYEOF'
+    ACTIONS_DB="$ACTIONS_DB" python3 - <<'PYEOF'
 import sqlite3, os
-db = os.environ.get('ACTIONS_DB', '/Users/aetherclaude/data/issue-actions.db')
+db = os.environ['ACTIONS_DB']
 os.makedirs(os.path.dirname(db), exist_ok=True)
 conn = sqlite3.connect(db)
 conn.executescript("""
@@ -153,7 +157,7 @@ record_action() {
     ACTIONS_DB="$ACTIONS_DB" python3 - "$issue_number" "$action" "$state" "$outcome" "$detail" "$RUN_ID" <<'PYEOF'
 import sqlite3, sys, os
 issue_number, action, state, outcome, detail, run_id = sys.argv[1:]
-db = os.environ.get('ACTIONS_DB', '/Users/aetherclaude/data/issue-actions.db')
+db = os.environ['ACTIONS_DB']
 try:
     conn = sqlite3.connect(db)
     conn.execute(
@@ -188,7 +192,7 @@ claim_acquire() {
     ACTIONS_DB="$ACTIONS_DB" python3 - "$kind" "$target" "${RUN_ID:-unknown}" "$CLAIM_TTL_SECS" <<'PYEOF'
 import sqlite3, sys, os, time
 kind, target, run_id, ttl = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-db = os.environ.get('ACTIONS_DB', '/Users/aetherclaude/data/issue-actions.db')
+db = os.environ['ACTIONS_DB']
 try:
     conn = sqlite3.connect(db, timeout=30)
     conn.execute('PRAGMA busy_timeout=30000')
@@ -216,12 +220,11 @@ PYEOF
 
 # --- Implement lock ---------------------------------------------------
 # One run at a time may implement an issue: implement deletes and recreates
-# /tmp/aetherclaude/issue-N and its branch, and every run's closing cleanup
+# $AC_WORKTREES/issue-N and its branch, and every run's closing cleanup
 # sweeps issue worktrees, so without this a second run wipes the first
 # one's work mid-edit. The lock holds this orchestrator's PID and is checked
 # with kill -0, so a run that dies releases it at once (re-applying the
 # label can retry straight away); the EXIT trap releases it otherwise.
-IMPLEMENT_LOCK_DIR="${IMPLEMENT_LOCK_DIR:-/tmp}"
 
 implement_lock_file() { echo "${IMPLEMENT_LOCK_DIR}/aetherclaude-implement-$1.lock"; }
 
@@ -251,7 +254,7 @@ db_get_state() {
     ACTIONS_DB="$ACTIONS_DB" python3 - "$issue_number" <<'PYEOF'
 import sqlite3, sys, os
 issue_number = int(sys.argv[1])
-db = os.environ.get('ACTIONS_DB', '/Users/aetherclaude/data/issue-actions.db')
+db = os.environ['ACTIONS_DB']
 try:
     conn = sqlite3.connect(db)
     row = conn.execute(
@@ -266,7 +269,7 @@ PYEOF
 }
 
 # --- GitHub App token ---
-get_app_token() { /Users/aetherclaude/bin/github-app-token.sh 2>/dev/null; }
+get_app_token() { "$AC_BIN/github-app-token.sh" 2>/dev/null; }
 
 # Get AetherClaude fork token with PR permissions (for cross-fork PR creation)
 get_fork_pr_token() {
@@ -313,7 +316,7 @@ print(json.loads(opener.open(req2).read())['token'])
 
 github_api() {
     local method="$1" endpoint="$2" token="$3"
-    echo "$token" | python3 /Users/aetherclaude/bin/gh-request.py "$method" "$endpoint"
+    echo "$token" | python3 "$AC_BIN/gh-request.py" "$method" "$endpoint"
 }
 
 github_api_body() {
@@ -321,7 +324,7 @@ github_api_body() {
     local tmpfile
     tmpfile=$(mktemp)
     echo "$body" > "$tmpfile"
-    echo "$token" | python3 /Users/aetherclaude/bin/gh-request.py "$method" "$endpoint" "$tmpfile"
+    echo "$token" | python3 "$AC_BIN/gh-request.py" "$method" "$endpoint" "$tmpfile"
     rm -f "$tmpfile"
 }
 
@@ -352,7 +355,7 @@ post_bot_comment() {
     if [ -n "${LAST_CLAUDE_SESSION_ID:-}" ]; then
         session_arg=(--session-id "$LAST_CLAUDE_SESSION_ID")
     fi
-    wrapped=$(printf '%s' "$body" | /Users/aetherclaude/bin/bot-cost.py wrap \
+    wrapped=$(printf '%s' "$body" | "$AC_BIN/bot-cost.py" wrap \
                 --kind "$kind" --endpoint "$endpoint" \
                 "${session_arg[@]}" --body - 2>/dev/null) \
         || wrapped="$body"
@@ -365,7 +368,7 @@ post_bot_comment() {
         target=$(printf '%s' "$endpoint" | sed -nE 's|.*/(issues\|pulls)/([0-9]+)/.*|\1:\2|p' \
                 | sed 's/^issues:/issue:/; s/^pulls:/pr:/')
         if [ -n "$target" ]; then
-            /Users/aetherclaude/bin/bot-cost.py backfill-url \
+            "$AC_BIN/bot-cost.py" backfill-url \
                 --target "$target" --url "$url" 2>/dev/null || true
         fi
     fi
@@ -410,19 +413,19 @@ post_antares_comment() {
 
 run_antares_pr() {
     local number="$1" repo_dir="$2" diff_file="$3" kind="${4:-pr}" first_cwe="${5:-}"
-    local runner="/Users/aetherclaude/bin/antares-pr.py"
+    local runner="$AC_BIN/antares-pr.py"
     [ -f "$runner" ] && [ -d "$repo_dir" ] && [ -s "$diff_file" ] || return 0
     curl -sf -o /dev/null --max-time 3 http://127.0.0.1:11434/api/tags 2>/dev/null || {
         log "ANTARES: model server down — skipping ${kind} #${number}"
         return 0
     }
-    local cache_dir="/Users/aetherclaude/data/antares"
+    local cache_dir="$AC_DATA/antares"
     mkdir -p "$cache_dir" 2>/dev/null || true
     local out="${cache_dir}/issue-${number}.json"
     log "ANTARES: ${kind} #${number} — class sweep on the PR scope${first_cwe:+, ${first_cwe} first}"
     record_action "$number" "detect" "detect" "started" "class sweep${first_cwe:+, ${first_cwe} first}"
-    /usr/bin/python3 "$runner" --repo "$repo_dir" --diff "$diff_file" --pr "$number" \
-        --out "$out" --latest /Users/aetherclaude/logs/antares-latest.json \
+    "$TOOL_PYTHON" "$runner" --repo "$repo_dir" --diff "$diff_file" --pr "$number" \
+        --out "$out" --latest "$AC_LOGS/antares-latest.json" \
         ${first_cwe:+--first-cwe "$first_cwe"} > /dev/null 2>&1 || true
     [ -s "$out" ] || {
         record_action "$number" "detect" "error" "failure" "no detector output"
@@ -456,8 +459,8 @@ run_antares_pr() {
 # =====================================================================
 run_validator() {
     local number="$1" repo_dir="$2" token="${3:-}"
-    local cache="/Users/aetherclaude/data/antares/issue-${number}.json"
-    local validator="/Users/aetherclaude/bin/fuzz-finding.sh"
+    local cache="$AC_DATA/antares/issue-${number}.json"
+    local validator="$AC_BIN/fuzz-finding.sh"
     local fuzz_seconds="${ANTARES_FUZZ_SECONDS:-40}"
     [ -s "$cache" ] || return 0
     [ -x "$validator" ] || return 0
@@ -465,13 +468,15 @@ run_validator() {
     # Toolchain presence by directory, not brew's exit code (brew is owned by
     # another user and may return non-zero for the agent even when installed).
     local qtprefix llvmprefix
-    qtprefix="$(/opt/homebrew/bin/brew --prefix qt 2>/dev/null || echo /opt/homebrew/opt/qt)"
-    llvmprefix="$(/opt/homebrew/bin/brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)"
+    qtprefix=$TOOL_QT_PREFIX
+    llvmprefix=$TOOL_LLVM_PREFIX
+    if [[ $OSTYPE == darwin* ]]; then
+        qtprefix="$(/opt/homebrew/bin/brew --prefix qt 2>/dev/null || echo "$TOOL_QT_PREFIX")"
+        llvmprefix="$(/opt/homebrew/bin/brew --prefix llvm 2>/dev/null || echo "$TOOL_LLVM_PREFIX")"
+    fi
     [ -d "$qtprefix/lib/QtCore.framework" ] && [ -x "$llvmprefix/bin/clang++" ] || {
         log "VALIDATOR: no Qt/LLVM toolchain — skipping #${number}"; return 0; }
-    # Canonical live-clone tools dir (/Users/aetherclaude/bin is a symlink farm
-    # into /Users/Shared/aetherclaude/bin, so tools are under /Users/Shared).
-    local tools="/Users/Shared/aetherclaude/tools/validator"
+    local tools="$AC_ROOT/tools/validator"
     [ -d "$tools" ] || return 0
 
     local cwe; cwe="$(jq -r '.cwe // ""' "$cache" 2>/dev/null)"
@@ -487,7 +492,7 @@ run_validator() {
         any=1
         log "VALIDATOR: fuzzing ${file} (${fuzz_seconds}s) for #${number}"
         record_action "$number" "validate" "started" "started" "$file"
-        vout="/Users/aetherclaude/data/antares/validate-${number}.json"
+        vout="$AC_DATA/antares/validate-${number}.json"
         "$validator" --repo "$repo_dir" --file "$file" \
             --harness "$harness" --dict "$dict" --seed "$seed" \
             --seconds "$fuzz_seconds" ${cwe:+--cwe "$cwe"} \
@@ -522,7 +527,7 @@ run_validator() {
 #   PATCHes the comment body to append a <details> footnote table.
 check_citations() {
     local number="$1" token="$2"
-    local workspace_main="/Users/aetherclaude/workspace/AetherSDR"
+    local workspace_main="$AC_WORKSPACE"
     [ -d "$workspace_main" ] || return 0
 
     local comments comment_data comment_id comment_body
@@ -691,7 +696,7 @@ log_galileo_run() {
     esac
     active_jsonl=$(ls -t "$session_dir"/*.jsonl 2>/dev/null | head -1)
     # Fire-and-forget; galileo-log-run.py swallows all errors internally.
-    python3 /Users/aetherclaude/bin/galileo-log-run.py \
+    python3 "$AC_BIN/galileo-log-run.py" \
         --flow "$flow" --ref "$ref" --status "$status" \
         --jsonl "${active_jsonl:-}" --log "$logfile" >/dev/null 2>&1 &
 }
@@ -732,7 +737,7 @@ run_claude() {
     # dashboard attributes the transcript (named after the session ID), its
     # subagents and its tool calls by this file; parallel runs share a cwd,
     # so neither the path nor the "active" trace can tell them apart.
-    local session_trace_dir="/Users/aetherclaude/state/session-trace"
+    local session_trace_dir="$AC_STATE/session-trace"
     if [ -n "${AETHER_TRACE_ID:-}" ] && mkdir -p "$session_trace_dir" 2>/dev/null; then
         printf '%s\n' "$AETHER_TRACE_ID" > "$session_trace_dir/$claude_session_id" 2>/dev/null || true
         find "$session_trace_dir" -type f -mtime +14 -delete 2>/dev/null || true
@@ -756,7 +761,7 @@ run_claude() {
     # until that file exists, so shipping the loop never changes agent behavior
     # on its own.
     local -a system_prompt_args=()
-    local op_notes_file="/Users/aetherclaude/state/operating-notes.md"
+    local op_notes_file="$AC_STATE/operating-notes.md"
     if [ -s "$op_notes_file" ]; then
         system_append="$(cat "$op_notes_file")${system_append:+$'\n\n'$system_append}"
         log "operating-notes: injecting $(grep -c '^- ' "$op_notes_file" 2>/dev/null || echo 0) ratified note(s)"
@@ -778,7 +783,7 @@ run_claude() {
 
         # Run claude in the caller's cwd. The orch chooses the right
         # working directory per case: $WORKSPACE for triage/welcome,
-        # /tmp/aetherclaude/issue-N for IMPLEMENT. We do not force a cd.
+        # $AC_WORKTREES/issue-N for IMPLEMENT. We do not force a cd.
         # Strip every .env-sourced variable from the agent's environment.
         # This script sources .env at startup and the agent needs none of it:
         # GitHub calls are brokered by the MCP server, which loads its own
@@ -793,7 +798,7 @@ run_claude() {
         local _envk
         while IFS= read -r _envk; do
             [ -n "$_envk" ] && env_strip+=( -u "$_envk" )
-        done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' /Users/aetherclaude/.env 2>/dev/null)
+        done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$AC_HOME/.env" 2>/dev/null)
 
         # Claude Code's own telemetry (metrics and traces, no prompt or tool
         # content) goes to the local OpenTelemetry Collector on loopback
@@ -838,9 +843,9 @@ run_claude() {
                 --strict-mcp-config \
                 --permission-mode bypassPermissions \
                 --allowedTools "$allowed_tools" \
-                --disallowedTools "Bash(sudo *),Bash(curl *),Bash(wget *),Bash(rm -rf *),Bash(ssh *),Bash(scp *),Bash(nc *),Bash(ncat *),Bash(dd *),Bash(mount *),Bash(chmod *),Bash(chown *),Bash(chsh *),Bash(passwd *),Bash(brew *),Bash(npm *),Bash(pip *),Bash(nft *),Bash(systemctl *),Bash(cat /Users/aetherclaude/.env),Bash(cat /Users/aetherclaude/.git-credentials),Bash(cat /Users/aetherclaude/.github-app-key.pem),Bash(echo \$*),Bash(env),Bash(printenv),Bash(set),Bash(git diff --no-index *),Bash(git *--no-index*),Read(//Users/aetherclaude/.env),Read(//Users/aetherclaude/.env.*),Read(//Users/aetherclaude/.git-credentials),Read(//Users/aetherclaude/.github-app-key.pem),Read(//Users/aetherclaude/.claude/.credentials.json),Read(//Users/aetherclaude/.ssh/**),Edit(//Users/aetherclaude/.env),Edit(//Users/aetherclaude/.claude/settings.json),WebFetch,WebSearch" \
+                --disallowedTools "Bash(sudo *),Bash(curl *),Bash(wget *),Bash(rm -rf *),Bash(ssh *),Bash(scp *),Bash(nc *),Bash(ncat *),Bash(dd *),Bash(mount *),Bash(chmod *),Bash(chown *),Bash(chsh *),Bash(passwd *),Bash(brew *),Bash(npm *),Bash(pip *),Bash(nft *),Bash(systemctl *),Bash(cat $AC_HOME/.env),Bash(cat $AC_HOME/.git-credentials),Bash(cat $AC_HOME/.github-app-key.pem),Bash(echo \$*),Bash(env),Bash(printenv),Bash(set),Bash(git diff --no-index *),Bash(git *--no-index*),Read(/$AC_HOME/.env),Read(/$AC_HOME/.env.*),Read(/$AC_HOME/.git-credentials),Read(/$AC_HOME/.github-app-key.pem),Read(/$AC_HOME/.claude/.credentials.json),Read(/$AC_HOME/.ssh/**),Edit(/$AC_HOME/.env),Edit(/$AC_HOME/.claude/settings.json),WebFetch,WebSearch" \
                 ${system_prompt_args[@]+"${system_prompt_args[@]}"} \
-                --mcp-config /Users/aetherclaude/.claude/mcp-servers.json \
+                --mcp-config "$AC_HOME/.claude/mcp-servers.json" \
             >> "$logfile" 2>&1 &
         claude_pid=$!
 
@@ -853,7 +858,7 @@ run_claude() {
         #
         # JSONL path: claude encodes cwd-with-slashes-replaced-by-dashes
         # into ~/.claude/projects/. `pwd -P` resolves /tmp -> /private/tmp.
-        local session_dir="/Users/aetherclaude/.claude/projects/$(pwd -P | sed 's|/|-|g')"
+        local session_dir="$AC_HOME/.claude/projects/$(pwd -P | sed 's|/|-|g')"
         local hb_start=$(date +%s)
         (
             while kill -0 "$claude_pid" 2>/dev/null; do
@@ -889,13 +894,13 @@ run_claude() {
                 fi
 
                 local last_mtime
-                last_mtime=$(stat -f %m "$active_jsonl" 2>/dev/null || echo "$hb_now")
+                last_mtime=$(stat "${STAT_MTIME[@]}" "$active_jsonl" 2>/dev/null || echo "$hb_now")
                 # A subagent (e.g. security-audit) writes its own transcript
                 # under <session>/subagents/ while the parent waits, so its
                 # activity counts as this run's activity.
                 local sub_dir="$session_dir/$claude_session_id/subagents" sub_mtime
                 if [ -d "$sub_dir" ]; then
-                    sub_mtime=$(find "$sub_dir" -type f -name '*.jsonl' -exec stat -f %m {} + 2>/dev/null | sort -n | tail -1)
+                    sub_mtime=$(find "$sub_dir" -type f -name '*.jsonl' -exec stat "${STAT_MTIME[@]}" {} + 2>/dev/null | sort -n | tail -1)
                     [ -n "$sub_mtime" ] && [ "$sub_mtime" -gt "$last_mtime" ] && last_mtime=$sub_mtime
                 fi
                 local idle=$((hb_now - last_mtime))
@@ -974,7 +979,7 @@ run_claude() {
 # --- Skill loader: reads prompt template from skills directory ---
 load_skill() {
     local skill_name="$1"
-    local skill_file="/Users/aetherclaude/skills/${skill_name}.md"
+    local skill_file="$AC_HOME/skills/${skill_name}.md"
     if [ -f "$skill_file" ]; then
         # Strip YAML frontmatter (lines between --- markers)
         sed '1{/^---$/!q;};1,/^---$/d' "$skill_file"
@@ -1025,7 +1030,7 @@ render_skill() {
 # our skills).
 read_skill_goal() {
     local skill_name="$1"
-    local skill_file="/Users/aetherclaude/skills/${skill_name}.md"
+    local skill_file="$AC_HOME/skills/${skill_name}.md"
     [ -f "$skill_file" ] || { echo ""; return 0; }
     # Portable extraction (works on BSD sed / macOS — the orchestrator's
     # production env — as well as GNU sed). Prior implementation used
@@ -1094,7 +1099,7 @@ prepare_attachments() {
     # status on stderr (which we let through to the orchestrator log).
     mapping=$(printf '%s\n\n%s\n' "$issue_body" "$issue_comments" \
         | GH_TOKEN="$GH_TOKEN" GITHUB_TOKEN="$GITHUB_TOKEN" \
-          /Users/Shared/aetherclaude/bin/download-issue-attachments.py "$dest" 2>>"$LOGDIR/orchestrator.log")
+          "$AC_ROOT/bin/download-issue-attachments.py" "$dest" 2>>"$LOGDIR/orchestrator.log")
     if [ -z "$mapping" ]; then
         echo ""
         return 0
@@ -1332,7 +1337,7 @@ skill_check_bug_reports() {
 # Usage: block=$(security_audit_block WORKTREE CODEGUARD_JSON NUMBER LABEL [FORCED_BY] [HARNESS_REASON])
 security_audit_block() {
     local wt="$1" cg_json="$2" number="$3" label="$4" forced_by="${5:-}" harness_reason="${6:-}"
-    local triage_py="/Users/aetherclaude/bin/security-triage.py"
+    local triage_py="$AC_BIN/security-triage.py"
     local force_reason="" fallback='{"required":false}' cg_file
     if [ -n "$forced_by" ]; then
         force_reason="maintainer @${forced_by} requested a security audit"
@@ -1347,7 +1352,7 @@ security_audit_block() {
         [ -n "$cg_json" ] || cg_json='{"findings":[]}'
         cg_file=$(mktemp -t security-triage-cg.XXXXXX)
         printf '%s' "$cg_json" > "$cg_file"
-        triage=$(/usr/bin/python3 "$triage_py" --worktree "$wt" --codeguard-json "$cg_file" \
+        triage=$("$TOOL_PYTHON" "$triage_py" --worktree "$wt" --codeguard-json "$cg_file" \
                      --force "$force_reason" 2>/dev/null || echo "$fallback")
         rm -f "$cg_file"
     fi
@@ -1395,7 +1400,7 @@ pr_diff_to_file() {
 # Usage: json=$(pr_blast_radius DIFF_FILE NUMBER MD_OUT)
 pr_blast_radius() {
     local diff="$1" number="$2" md="$3" json state detail
-    json=$(/usr/bin/python3 /Users/aetherclaude/bin/codegraph-pr-risk.py --diff-file "$diff" \
+    json=$("$TOOL_PYTHON" "$AC_BIN/codegraph-pr-risk.py" --diff-file "$diff" \
                --pr "$number" --record --markdown "$md" 2>/dev/null) || json=""
     [ -n "$json" ] || json='{"status":"error","error":"scorer produced no output","above":false}'
     state=$(printf '%s' "$json" | jq -r 'if .status == "scored" then (if .above then "above" else "below" end) else (.status // "error") end' 2>/dev/null || echo error)
@@ -1466,7 +1471,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     # worktree — shared by CodeGuard (feeds the review) and the Antares
     # Detector (runs after). Best-effort: if checkout fails, both are skipped
     # and the review still runs on the diff alone.
-    local pr_worktree="/tmp/aetherclaude/pr-${pr_number}"
+    local pr_worktree="$AC_WORKTREES/pr-${pr_number}"
     local have_pr_worktree=0
     rm -rf "$pr_worktree" 2>/dev/null
     git -C "$WORKSPACE" worktree prune 2>/dev/null || true
@@ -1482,9 +1487,9 @@ list_pr_files for the remainder before commenting on anything below this point]"
     # become a block Claude folds into its review AND a standalone advisory
     # comment. Never blocks the review.
     local codeguard_block="" cg_count=0 cg_map=""
-    if [ "$have_pr_worktree" = 1 ] && [ -x /Users/aetherclaude/bin/codeguard-scan.sh ]; then
+    if [ "$have_pr_worktree" = 1 ] && [ -x "$AC_BIN/codeguard-scan.sh" ]; then
         local codeguard_json
-        codeguard_json=$(otel_step "codeguard scan" /Users/aetherclaude/bin/codeguard-scan.sh "$pr_worktree" pr "$pr_number" 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"codeguard-scan.sh failed"}]}')
+        codeguard_json=$(otel_step "codeguard scan" "$AC_BIN/codeguard-scan.sh" "$pr_worktree" pr "$pr_number" 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"codeguard-scan.sh failed"}]}')
         cg_count=$(printf '%s' "$codeguard_json" | jq '.findings | length' 2>/dev/null || echo 0)
         # A scan only counts as clean when every file was actually scanned.
         local cg_errs cg_err_msg
@@ -1502,7 +1507,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
             local cg_in
             cg_in=$(mktemp -t cg-findings.XXXXXX); cg_map=$(mktemp -t cg-map.XXXXXX)
             printf '%s' "$codeguard_json" > "$cg_in"
-            codeguard_block=$(/usr/bin/python3 /Users/aetherclaude/bin/codeguard-verdicts.py prompt \
+            codeguard_block=$("$TOOL_PYTHON" "$AC_BIN/codeguard-verdicts.py" prompt \
                                   --findings "$cg_in" --map "$cg_map" 2>/dev/null)
             rm -f "$cg_in"
             codeguard_block=$(printf '%s\n\nWhen you finish, end your final message (after posting the review; it is read by the harness, not posted) with a fenced block tagged `codeguard-verdicts` holding a JSON array with one object per finding ID above: {"id": "CG1", "verdict": "confirmed" | "needs-human" | "false-positive", "reason": "one line"}. Base each verdict on the security-audit subagent'"'"'s triage when it ran, otherwise on your own reading of the code.' "$codeguard_block")
@@ -1566,7 +1571,7 @@ list_pr_files for the remainder before commenting on anything below this point]"
     log "Reviewed PR #${pr_number}"
     if [ -n "$cg_map" ] && [ -s "$cg_map" ]; then
         local cg_verdicts
-        cg_verdicts=$(/usr/bin/python3 /Users/aetherclaude/bin/codeguard-verdicts.py harvest \
+        cg_verdicts=$("$TOOL_PYTHON" "$AC_BIN/codeguard-verdicts.py" harvest \
                           --map "$cg_map" --log "$review_log" --source pr --ref "$pr_number" 2>/dev/null)
         log "CODEGUARD: PR #${pr_number} verdicts ${cg_verdicts:-none}"
         rm -f "$cg_map"
@@ -1703,7 +1708,7 @@ skill_explain_ci_failures() {
         local already_explained
         already_explained=$(ACTIONS_DB="$ACTIONS_DB" python3 -c "
 import sqlite3, os
-db=os.environ.get('ACTIONS_DB','/Users/aetherclaude/data/issue-actions.db')
+db=os.environ['ACTIONS_DB']
 conn=sqlite3.connect(db)
 row=conn.execute('SELECT id FROM issue_actions WHERE issue_number=? AND action=?',(int('$pr_number'),'ci_explain')).fetchone()
 conn.close()
@@ -1757,14 +1762,14 @@ print('yes' if row else '')
         local already_detected
         already_detected=$(ACTIONS_DB="$ACTIONS_DB" python3 -c "
 import sqlite3, os
-db=os.environ.get('ACTIONS_DB','/Users/aetherclaude/data/issue-actions.db')
+db=os.environ['ACTIONS_DB']
 conn=sqlite3.connect(db)
 row=conn.execute('SELECT id FROM issue_actions WHERE issue_number=? AND action=?',(int('$pr_number'),'detect')).fetchone()
 conn.close()
 print('yes' if row else '')
 " 2>/dev/null)
         if [ -z "$already_detected" ]; then
-            local ci_worktree="/tmp/aetherclaude/ci-${pr_number}"
+            local ci_worktree="$AC_WORKTREES/ci-${pr_number}"
             rm -rf "$ci_worktree" 2>/dev/null
             git -C "$WORKSPACE" worktree prune 2>/dev/null || true
             if git -C "$WORKSPACE" fetch -q origin "pull/${pr_number}/head" 2>/dev/null \
@@ -1805,7 +1810,7 @@ skill_detect_duplicates() {
         local already_checked
         already_checked=$(ACTIONS_DB="$ACTIONS_DB" python3 -c "
 import sqlite3, os
-db=os.environ.get('ACTIONS_DB','/Users/aetherclaude/data/issue-actions.db')
+db=os.environ['ACTIONS_DB']
 conn=sqlite3.connect(db)
 row=conn.execute('SELECT id FROM issue_actions WHERE issue_number=? AND action=?',(int('$number'),'dup_check')).fetchone()
 conn.close()
@@ -2587,7 +2592,7 @@ work that is already merged."
             fi
 
             # Create ephemeral worktree for isolation
-            local WORKTREE="/tmp/aetherclaude/issue-${number}"
+            local WORKTREE="$AC_WORKTREES/issue-${number}"
             rm -rf "$WORKTREE" 2>/dev/null
             git -C "$WORKSPACE" worktree prune 2>/dev/null || true
             git -C "$WORKSPACE" branch -D "$branch" 2>/dev/null || true
@@ -2611,7 +2616,7 @@ work that is already merged."
             # subsystem layout before it reads source. Best-effort: empty if
             # the pack/DB isn't available, so a missing map never blocks a fix.
             local repo_pack
-            repo_pack=$(/usr/bin/python3 /Users/aetherclaude/bin/codegraph-cartographer.py --implement-context 2>/dev/null || true)
+            repo_pack=$("$TOOL_PYTHON" "$AC_BIN/codegraph-cartographer.py" --implement-context 2>/dev/null || true)
 
             local skill_template
             skill_template=$(load_skill "implement-fix")
@@ -2626,8 +2631,8 @@ work that is already merged."
             # They go in the system prompt (run_claude's 4th argument), not the
             # prompt. Fail-open.
             local codeguard_rules=""
-            local cg_dir="/Users/Shared/aetherclaude/config/codeguard/rules"
-            local cg_full="/Users/aetherclaude/.claude/plugins/marketplaces/project-codeguard/skills/codeguard/references"
+            local cg_dir="$AC_ROOT/config/codeguard/rules"
+            local cg_full="$AC_HOME/.claude/plugins/marketplaces/project-codeguard/skills/codeguard/references"
             if [ -f "$cg_dir/hardcoded-credentials.md" ]; then
                 codeguard_rules=$(printf 'Cisco **CodeGuard** secure-by-default rules are ACTIVE — apply them while writing the fix; do not introduce patterns they forbid. These ALWAYS apply:\n\n%s\n\n%s\n\n%s\n\nFor the C/C++ you touch, this rule also applies:\n\n%s\n\nWhen the fix touches input parsing, authentication, authorization, file handling, logging or stored data, read and follow the matching rule under `%s/` before writing: input-validation-injection.md, authentication-mfa.md, authorization-access-control.md, file-handling-and-uploads.md, logging.md, data-storage.md. When you apply a rule, note it briefly in the PR body (e.g. "CodeGuard: snprintf per write-memory-safe-systems-code").' "$(cat "$cg_dir/hardcoded-credentials.md")" "$(cat "$cg_dir/crypto-algorithms.md")" "$(cat "$cg_dir/digital-certificates.md" 2>/dev/null)" "$(cat "$cg_dir/write-memory-safe-systems-code.md" 2>/dev/null)" "$cg_full")
             fi
@@ -2787,7 +2792,7 @@ work that is already merged."
             # hit exactly this: branch was pushed (GraphQL succeeded),
             # node exited non-zero post-success, orchestrator died at
             # the assignment with no log, no PR created.
-            commit_result=$(/opt/homebrew/bin/node /Users/aetherclaude/bin/commit-signed.js \
+            commit_result=$("$TOOL_NODE" "$AC_BIN/commit-signed.js" \
                 "$branch" "$commit_msg" "$WORKTREE" 2>>"$LOGDIR/commit-signed-stderr.log") && commit_exit=0 || commit_exit=$?
             # Note: stderr is now redirected to a sidecar file rather than
             # being merged with stdout via 2>&1. Trace 04721520 (#2554) hit
@@ -2861,7 +2866,7 @@ PYEOF
             # (auto-merge enablement) that would otherwise silent-kill
             # the orchestrator at this assignment.
             local pr_result pr_exit
-            pr_result=$(/opt/homebrew/bin/node /Users/aetherclaude/bin/create-pr.js "$pr_title" "$branch" "$number" "$pr_body_file" 2>/dev/null) && pr_exit=0 || pr_exit=$?
+            pr_result=$("$TOOL_NODE" "$AC_BIN/create-pr.js" "$pr_title" "$branch" "$number" "$pr_body_file" 2>/dev/null) && pr_exit=0 || pr_exit=$?
             # Legacy inline PR creation (replaced by create-pr.js):
             if false; then
             pr_result=$(echo "unused" | python3 -c "
@@ -2980,7 +2985,7 @@ git reset --hard origin/main --quiet 2>/dev/null || { log "ERROR: reset to origi
 TRIGGER_EVENT=""
 TRIGGER_ACTION=""
 TRIGGER_LABEL=""
-TRIGGER_FILE="/Users/aetherclaude/state/trigger-event.${LOCK_KEY}"
+TRIGGER_FILE="$AC_STATE/trigger-event.${LOCK_KEY}"
 if [ -f "$TRIGGER_FILE" ]; then
     raw=$(cat "$TRIGGER_FILE" 2>/dev/null)
     rm -f "$TRIGGER_FILE"
@@ -3117,16 +3122,16 @@ fi
 # show "Prompt scanner skipped: <reason>" rather than just zero.
 if ! command -v mcp-scanner &>/dev/null; then
     log "Prompt scanner skipped: mcp-scanner not in PATH"
-elif [ ! -x /Users/aetherclaude/bin/skills-to-prompts-json.py ]; then
+elif [ ! -x "$AC_BIN/skills-to-prompts-json.py" ]; then
     log "Prompt scanner skipped: skills-to-prompts-json.py not executable"
 elif [ -z "${EVENT_SKILLS:-}" ]; then
     log "Prompt scanner skipped: no EVENT_SKILLS for this trigger"
 elif true; then
     PROMPTS_JSON="$LOGDIR/skill-prompts-latest.json"
     if [ "$EVENT_SKILLS" = "all" ]; then
-        /Users/aetherclaude/bin/skills-to-prompts-json.py > "$PROMPTS_JSON" 2>/dev/null
+        "$AC_BIN/skills-to-prompts-json.py" > "$PROMPTS_JSON" 2>/dev/null
     else
-        /Users/aetherclaude/bin/skills-to-prompts-json.py | \
+        "$AC_BIN/skills-to-prompts-json.py" | \
             jq --arg names "$EVENT_SKILLS" \
                '.prompts |= map(select(.name as $n | $names | split(",") | index($n)))' \
                > "$PROMPTS_JSON" 2>/dev/null
@@ -3137,7 +3142,7 @@ elif true; then
         # the static analyzer-list builder. The wrapper bypasses that bug
         # by calling Scanner._analyze_prompt directly, so we get YARA threat
         # detection AND prompt_defense advisory hardening findings.
-        PROMPT_SCAN=$(/Users/aetherclaude/bin/scan-prompts-pd.py "$PROMPTS_JSON" 2>/dev/null)
+        PROMPT_SCAN=$("$AC_BIN/scan-prompts-pd.py" "$PROMPTS_JSON" 2>/dev/null)
         echo "$PROMPT_SCAN" > "$LOGDIR/prompt-scan-latest.json"
         PROMPT_TOTAL=$(echo "$PROMPT_SCAN" | python3 -c "
 import sys, json
@@ -3184,7 +3189,7 @@ except: print(0)
 fi
 
 # --- @Mention handler (priority — runs before all other skills) ---
-MENTION_FILE="/Users/aetherclaude/state/mention.${LOCK_KEY}"
+MENTION_FILE="$AC_STATE/mention.${LOCK_KEY}"
 if [ -f "$MENTION_FILE" ]; then
     MENTION_NUMBER=$(cat "$MENTION_FILE")
     rm -f "$MENTION_FILE"
@@ -3359,8 +3364,8 @@ case "$TRIGGER_EVENT" in
         # detached one-shot so it doesn't hold the orchestrator's lock or
         # block other skills if it takes a while.
         log "Trigger: release published — kicking off release-notes generator"
-        if [ -x /Users/aetherclaude/bin/run-release-notes.sh ]; then
-            /Users/aetherclaude/bin/run-release-notes.sh > "$LOGDIR/release-notes-$(date +%Y%m%d-%H%M%S).log" 2>&1 &
+        if [ -x "$AC_BIN/run-release-notes.sh" ]; then
+            "$AC_BIN/run-release-notes.sh" > "$LOGDIR/release-notes-$(date +%Y%m%d-%H%M%S).log" 2>&1 &
         fi
         ;;
     "")
@@ -3405,7 +3410,7 @@ cd "$WORKSPACE"
 git checkout main --quiet 2>/dev/null
 # Leave the worktrees of issues another live run is implementing; git also
 # refuses to delete the branches checked out in them.
-for _wt in /tmp/aetherclaude/issue-*; do
+for _wt in "$AC_WORKTREES"/issue-*; do
     [ -e "$_wt" ] || continue
     _holder=$(implement_lock_holder "${_wt##*/issue-}")
     [ -n "$_holder" ] && [ "$_holder" != "$$" ] && continue
@@ -3417,7 +3422,7 @@ git clean -fd 2>/dev/null
 
 # Scrub tokens from Claude Code session logs (all files, all token types)
 find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while read f; do
-    sed -i "" \
+    sed "${SED_IN_PLACE[@]}" \
         -e "s/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g" \
         -e "s/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g" \
         -e "s/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g" \

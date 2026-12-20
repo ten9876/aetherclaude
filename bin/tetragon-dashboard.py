@@ -20,6 +20,23 @@ Unified security observability across all 7 defense rings.
 import json, os, sys, time, re, sqlite3, threading, argparse, subprocess, glob
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
+# bin/ helpers resolve from this file's real directory, however
+# the dashboard is started (launchd runs the script; tests import it).
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
+AC_HOME = HOST['AC_HOME']
+AC_ROOT = HOST['AC_ROOT']
+AC_DATA = HOST['AC_DATA']
+AC_LOGS = HOST['AC_LOGS']
+AC_STATE = HOST['AC_STATE']
+AC_WORKSPACE = HOST['AC_WORKSPACE']
+AC_BIN = HOST['AC_BIN']
+LINUX = sys.platform == 'linux'
+SHADOW = os.environ.get('AC_SHADOW', '1' if LINUX else '0') != '0'
+FIREWALL_COUNT = '/run/ac-netlog/blocked' if LINUX else f'{AC_LOGS}/pf-blocked-count'
+PROXY_LOG = '/var/log/tinyproxy/tinyproxy-access.log' if LINUX else f'{AC_LOGS}/tinyproxy-access.log'
+
 
 class _DashboardServer(ThreadingHTTPServer):
     """The page opens a dozen API requests at once and the tunnel multiplexes
@@ -67,15 +84,15 @@ def coerce_ms_iso(s):
 
 AETHERCLAUDE_UID = 965
 MAX_EVENTS = 5000
-EVENTS_DB = '/Users/aetherclaude/data/events.db'
+EVENTS_DB = f'{AC_DATA}/events.db'
 # eslogger's per-process telemetry (fork/exec/exit/unlink of every process
 # under the agent UID) runs to ~1M rows a day against ~15k for every other
 # source together. It has its own database and size cap so that volume never
 # evicts the other sources' history from events.db. Its rows carry no trace:
 # process events are per-UID, not per-run.
-ESLOGGER_DB = '/Users/aetherclaude/data/eslogger.db'
+ESLOGGER_DB = os.path.join(AC_DATA, 'process.db' if LINUX else 'eslogger.db')
 ESLOGGER_SOURCE = 'eslogger'
-ISSUE_ACTIONS_DB = '/Users/aetherclaude/data/issue-actions.db'
+ISSUE_ACTIONS_DB = f'{AC_DATA}/issue-actions.db'
 # Hosts the proxy refuses by design whose denials say nothing about what the
 # agent is doing: Claude Code's own analytics intake. Their denials are still
 # logged and listed, but they don't count toward ring 2 or raise alerts.
@@ -88,7 +105,7 @@ _R2_DENIED_24H_SQL = (
 REFRESH_INTERVAL_MS = 3000
 TOKEN_REFRESH_SECS = 30
 RING_REFRESH_SECS = 15
-SESSION_DIR = '/Users/aetherclaude/.claude/projects'
+SESSION_DIR = f'{AC_HOME}/.claude/projects'
 
 # Anthropic Max subscription. Bills on day SUBSCRIPTION_BILL_DAY of each
 # month for SUBSCRIPTION_AMOUNT_USD. The dashboard's ROI panel shows two
@@ -100,9 +117,9 @@ SUBSCRIPTION_AMOUNT_USD  = float(os.environ.get('CLAUDE_MAX_AMOUNT_USD', 200))
 # auto-discovered as the most-recent bill day on or before the oldest
 # session JSONL's mtime.
 SUBSCRIPTION_START_DATE  = os.environ.get('CLAUDE_MAX_START_DATE', '')
-VALIDATION_LOG = '/Users/aetherclaude/logs/validation.log'
-MCP_AUDIT_LOG = '/Users/aetherclaude/logs/mcp-audit.log'
-ORCHESTRATOR_LOG = '/Users/aetherclaude/logs/orchestrator.log'
+VALIDATION_LOG = f'{AC_LOGS}/validation.log'
+MCP_AUDIT_LOG = f'{AC_LOGS}/mcp-audit.log'
+ORCHESTRATOR_LOG = f'{AC_LOGS}/orchestrator.log'
 
 # Private fonts directory — for proprietary/branded font files that are
 # NOT committed to the repo. Drop a .woff2/.woff/.otf/.ttf file here and
@@ -111,7 +128,7 @@ ORCHESTRATOR_LOG = '/Users/aetherclaude/logs/orchestrator.log'
 # with the env var if you want to keep fonts somewhere else on the box.
 PRIVATE_FONTS_DIR = os.environ.get(
     'AETHERCLAUDE_PRIVATE_FONTS_DIR',
-    '/Users/aetherclaude/private/fonts'
+    f'{AC_HOME}/private/fonts'
 )
 
 # Codegraph (AetherSDR knowledge-graph viz) — read by /codegraph and
@@ -122,21 +139,22 @@ PRIVATE_FONTS_DIR = os.environ.get(
 # (which writes via a Colima/Docker container running under jeremy's
 # colima socket) can publish atomically without needing root or
 # aetherclaude-owned data dir write access.
-CODEGRAPH_DB = '/Users/Shared/aetherclaude/data/codegraph.db'
-CODEGRAPH_ASSETS_DIR = '/Users/Shared/aetherclaude/assets/codegraph'
+CODEGRAPH_DB = os.environ.get('CODEGRAPH_DB', f'{AC_ROOT}/data/codegraph.db')
+CODEGRAPH_DIR = os.path.dirname(CODEGRAPH_DB)
+CODEGRAPH_ASSETS_DIR = f'{AC_ROOT}/assets/codegraph'
 # graphify writes its self-contained viz inside the source tree it
 # analyzes. We serve it via /codegraph/graphify so the dashboard's
 # "Graphify" view mode can load it in an iframe.
-GRAPHIFY_OUT_DIR = '/Users/aetherclaude/workspace/AetherSDR/src/graphify-out'
-CLAUDE_PROJECTS_DIR = '/Users/aetherclaude/.claude/projects'
+GRAPHIFY_OUT_DIR = f'{AC_WORKSPACE}/src/graphify-out'
+CLAUDE_PROJECTS_DIR = f'{AC_HOME}/.claude/projects'
 # How many chars of prompt/response text to surface in the args column.
 # Long enough to be informative for the SE demo (the first paragraph of an
 # agent prompt with the meta-instructions is usually the interesting part),
 # short enough to keep the events.db rows reasonable.
 _TRANSCRIPT_PREVIEW_CHARS = 500
-SESSION_DIR = '/Users/aetherclaude/.claude/projects'
-MCP_SCAN_FILE = '/Users/aetherclaude/logs/mcp-scan-latest.json'
-SKILL_SCAN_FILE = '/Users/aetherclaude/logs/skill-scan-latest.json'
+SESSION_DIR = f'{AC_HOME}/.claude/projects'
+MCP_SCAN_FILE = f'{AC_LOGS}/mcp-scan-latest.json'
+SKILL_SCAN_FILE = f'{AC_LOGS}/skill-scan-latest.json'
 NOISE_BINARIES = {'/usr/bin/python3', '/usr/local/bin/tetragon-dashboard.py'}
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '')
 WEBHOOK_EVENTS = {'issues', 'issue_comment', 'pull_request', 'pull_request_review',
@@ -169,7 +187,7 @@ _claude_active_lock = threading.Lock()
 _active_trace_id = None
 _active_trace_started_ts = 0
 _TRACE_FALLBACK_WINDOW_SECS = 600
-ACTIVE_TRACE_FILE = '/Users/aetherclaude/state/active-trace-id'
+ACTIVE_TRACE_FILE = f'{AC_STATE}/active-trace-id'
 # Map first-8-chars-of-trace_id → full trace_id, populated when /webhook
 # mints. tail_orchestrator_skills uses this to expand the [xxxxxxxx] prefix
 # embedded in orchestrator.log lines back into a full UUID.
@@ -230,9 +248,9 @@ _SECRET_PATTERNS = [
     # Anthropic API keys and Claude Code OAuth tokens (sk-ant-*).
     (_re.compile(r'(sk-ant-[A-Za-z0-9_\-]{20,})'), '***'),
     # File paths to credential stores (full path or bare filename)
-    (_re.compile(r'(?:/Users/aetherclaude/)?\.gh-token'), '***'),
-    (_re.compile(r'(?:/Users/aetherclaude/)?(?:\.claude/)?\.credentials\.json'), '***'),
-    (_re.compile(r'(?:/Users/aetherclaude/)?\.git-credentials'), '***'),
+    (_re.compile(r'(?:/(?:Users|home)/aetherclaude/)?\.gh-token'), '***'),
+    (_re.compile(r'(?:/(?:Users|home)/aetherclaude/)?(?:\.claude/)?\.credentials\.json'), '***'),
+    (_re.compile(r'(?:/(?:Users|home)/aetherclaude/)?\.git-credentials'), '***'),
     (_re.compile(r'/tmp/gh_app_token\.txt'), '***'),
     # Webhook secret. Guard against an unset/empty secret: re.compile('') is a
     # zero-width pattern that matches at EVERY position, turning each event's
@@ -1596,8 +1614,8 @@ def _galileo_signals(max_age=1800):
 # NOTHING reaches the live agent until a human promotes it to the active file
 # (bin/promote-operating-notes.sh). run-agent.sh injects only the active file via
 # --append-system-prompt. Regenerated each Galileo insights cycle; fail-open.
-OPERATING_NOTES_PROPOSED = '/Users/aetherclaude/state/operating-notes.proposed.md'
-OPERATING_NOTES_ACTIVE = '/Users/aetherclaude/state/operating-notes.md'
+OPERATING_NOTES_PROPOSED = f'{AC_STATE}/operating-notes.proposed.md'
+OPERATING_NOTES_ACTIVE = f'{AC_STATE}/operating-notes.md'
 
 def _write_proposed_operating_notes(signals):
     try:
@@ -2090,8 +2108,8 @@ def db_trace_backfill_correlator():
             except Exception:
                 pass
 
-ORCH_LOCK_FMT = '/tmp/aetherclaude-{}.lock'
-ACTIVE_TRACE_PREFIX = '/Users/aetherclaude/state/active-trace-id.'
+ORCH_LOCK_FMT = os.path.join(HOST['AC_RUN'], 'aetherclaude-{}.lock')
+ACTIVE_TRACE_PREFIX = f'{AC_STATE}/active-trace-id.'
 
 
 def _orchestrator_alive(lock_key):
@@ -2186,7 +2204,7 @@ def db_purge_if_needed(max_gb=250):
             # Log the purge
             try:
                 import datetime
-                with open('/Users/aetherclaude/logs/orchestrator.log', 'a') as f:
+                with open(ORCHESTRATOR_LOG, 'a') as f:
                     f.write(f'{datetime.datetime.now().isoformat()} DASHBOARD: Purged {purge_count} events from DB ({size_gb:.1f}GB exceeded {max_gb}GB limit). {remaining} events remaining.\n')
             except: pass
     except Exception as _e: _log_exc('db_purge_if_needed', _e)
@@ -2268,11 +2286,10 @@ def compute_posture():
     # r1 firewall: the control being ALIVE is the signal — blocked packets
     # are it working, never a penalty.
     try:
-        with open('/Users/aetherclaude/logs/pf-blocked-count') as f:
-            f.read()
-        st('r1', 'green', 'pf active, counter readable')
-    except Exception:
-        st('r1', 'yellow', 'pf blocked-count unreadable')
+        _firewall_count()
+        st('r1', 'green', 'nftables active' if LINUX else 'pf active, counter readable')
+    except (OSError, ValueError):
+        st('r1', 'red' if LINUX else 'yellow', 'firewall counter unavailable')
 
     d = w['r2_denied_24h']
     if d == 0: st('r2', 'green', 'no proxy denials in 24h')
@@ -2403,9 +2420,6 @@ def _iso_secs(a, b):
     except Exception:
         return None
 
-# bin/ helpers (ci_diagnose) resolve from this file's real directory, however
-# the dashboard is started (launchd runs the script; tests import it).
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from ci_diagnose import _LOG_TS_RE  # noqa: E402
 _SIZE_RE = re.compile(r'([\d.]+)\s*(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)\b')
 _SIZE_MULT = {'B': 1e-9, 'KB': 1e-6, 'MB': 1e-3, 'GB': 1, 'TB': 1e3,
@@ -2717,7 +2731,7 @@ def _webhook_gh_get(path):
     import urllib.request
     now = time.time()
     if not _webhook_gh_token['value'] or now - _webhook_gh_token['at'] > 45 * 60:
-        tok = sh('HTTPS_PROXY=http://127.0.0.1:8888 /Users/aetherclaude/bin/github-app-token.sh')
+        tok = sh(f'HTTPS_PROXY=http://127.0.0.1:8888 {AC_BIN}/github-app-token.sh')
         if not tok:
             raise RuntimeError('github-app-token.sh returned no token')
         _webhook_gh_token.update(value=tok, at=now)
@@ -3099,7 +3113,7 @@ def fetch_main_ci(opener, hdrs, publish=None, prev=None):
         _main_ci_diag_failures.pop(jid, None)
     return out
 
-MAIN_CI_SNAPSHOT = '/Users/aetherclaude/state/main-ci.json'
+MAIN_CI_SNAPSHOT = f'{AC_STATE}/main-ci.json'
 
 def _main_ci_save(data):
     try:
@@ -3123,7 +3137,7 @@ def main_ci_poller():
         pass
     while True:
         try:
-            token = sh('HTTPS_PROXY=http://127.0.0.1:8888 /Users/aetherclaude/bin/github-app-token.sh')
+            token = sh(f'HTTPS_PROXY=http://127.0.0.1:8888 {AC_BIN}/github-app-token.sh')
             if token:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': 'http://127.0.0.1:8888'}))
                 hdrs = {'Authorization': f'token {token}', 'Accept': 'application/vnd.github+json',
@@ -3155,7 +3169,7 @@ ACTIVE_JOBS_HISTORY_SECS = 24 * 3600
 # chart can scroll back (ACTIVITY_WINDOW_DAYS).
 ACTIVE_JOBS_RETAIN_SECS = 7 * 86400
 ACTIVE_JOBS_BUCKET_SECS = 300
-ACTIVE_JOBS_SNAPSHOT = '/Users/aetherclaude/state/active-jobs.json'
+ACTIVE_JOBS_SNAPSHOT = f'{AC_STATE}/active-jobs.json'
 ACTIVE_JOBS_OS = ('linux', 'windows', 'macos')
 _active_jobs_lock = threading.Lock()
 _active_jobs_jobs = {}     # job id -> {'status','os','name','run_id','created_at','started_at','seen'}
@@ -3646,7 +3660,7 @@ def activity_window(end, now=None):
 # Standings are scored from the facts bin/contributor-points.py collects
 # (hourly, com.aetherclaude.contributors) into CONTRIBUTOR_DB. Scoring is a
 # pure function of that database, cached until it changes or for 5 minutes.
-CONTRIBUTOR_DB = '/Users/aetherclaude/data/contributors.db'
+CONTRIBUTOR_DB = f'{AC_DATA}/contributors.db'
 LEADERBOARD_WINDOWS = 11           # This week plus the last 10 releases, as tabs
 LEADERBOARD_EVENTS_ALL_TIME = 200  # newest ledger rows per person on All time
 _leaderboard_cache = {'key': None, 'ts': 0.0, 'data': None}
@@ -3669,7 +3683,7 @@ def _leaderboard_page():
 # ── Supply chain (/supply-chain) ─────────────────────────────────────────
 # Built per request from the nightly cpp-aibom scan, so a new scan shows
 # at once; the page itself is read from disk like the leaderboard's.
-AIBOM_LATEST = '/Users/aetherclaude/logs/aibom-latest.json'
+AIBOM_LATEST = f'{AC_LOGS}/aibom-latest.json'
 import supply_chain  # noqa: E402
 
 def _supply_chain_page():
@@ -3875,7 +3889,28 @@ DC_GATEWAY_SUBSYSTEMS = ('api', 'guardrail', 'telemetry', 'watcher')
 DC_GATEWAY_REALERT_SECS = 6 * 3600
 
 def _launchd_job(job):
-    """launchd's view of a job: {'loaded', 'runs', 'state', 'last_exit'}."""
+    """Normalize service status for the existing watches."""
+    if LINUX:
+        units = {
+            DC_GATEWAY_JOB: ['ac-dc-gateway.service'],
+            ESLOGGER_JOB: ['tetragon.service', 'ac-proc-bridge.service'],
+            CODEGRAPH_REFRESH_JOB: ['ac-codegraph-refresh.service'],
+        }[job]
+        runs = 0
+        for unit in units:
+            result = subprocess.run(
+                ['systemctl', 'show', unit, '--property=LoadState,ActiveState,NRestarts,ExecMainStatus'],
+                capture_output=True, text=True, timeout=5, check=True)
+            fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+            if fields.get('LoadState') != 'loaded':
+                return {'loaded': False, 'unit': unit}
+            state = fields['ActiveState']
+            if state != 'active' and job != CODEGRAPH_REFRESH_JOB:
+                return {'loaded': False, 'unit': unit, 'state': state}
+            runs += int(fields.get('NRestarts', '0'))
+        return {'loaded': True, 'runs': str(runs), 'last_exit': fields.get('ExecMainStatus'),
+                'state': 'running' if state in ('activating', 'active') else state}
+
     r = subprocess.run(['/bin/launchctl', 'print', job], capture_output=True,
                        text=True, timeout=10)
     out = r.stdout
@@ -3903,8 +3938,10 @@ def _dc_gateway_problem(prev_runs):
         info = _launchd_job(DC_GATEWAY_JOB)
     except Exception as _e:
         _log_exc('dc_gateway_launchd', _e, every=600)
-    if info and not info.get('loaded'):
-        return 'launchd job is not loaded', info
+    if not info:
+        return 'service status unavailable', info
+    if not info.get('loaded'):
+        return (f"{info['unit']} unavailable" if 'unit' in info else 'launchd job is not loaded'), info
     runs = int(info['runs']) if str(info.get('runs', '')).isdigit() else None
     if runs is not None and prev_runs is not None and runs - prev_runs >= DC_GATEWAY_RESPAWNS:
         return (f'launchd respawned it {runs - prev_runs} times in a minute '
@@ -3960,7 +3997,7 @@ def dc_gateway_watch():
 # 0-14 of them; WEBHOOK_INTAKE_MAX_ERRORS within WEBHOOK_INTAKE_WINDOW raises
 # a critical alert, repeated every WEBHOOK_INTAKE_REALERT_SECS until the
 # window is clear again.
-CLOUDFLARED_ERROR_LOG = '/Users/aetherclaude/logs/cloudflared-error.log'
+CLOUDFLARED_ERROR_LOG = f'{AC_LOGS}/cloudflared-error.log'
 WEBHOOK_INTAKE_CHECK_SECS = 60
 WEBHOOK_INTAKE_WINDOW = 900
 WEBHOOK_INTAKE_MAX_ERRORS = 10
@@ -4002,7 +4039,7 @@ class _LogTail:
 # not the agent is running. The refusal in eslogger.log, or a respawn loop,
 # lasting ESLOGGER_GRACE turns Ring 3 red and raises a critical alert.
 ESLOGGER_JOB = 'system/com.aetherclaude.eslogger'
-ESLOGGER_LOG = '/Users/aetherclaude/logs/eslogger.log'
+ESLOGGER_LOG = f'{AC_LOGS}/eslogger.log'
 ESLOGGER_CHECK_SECS = 60
 ESLOGGER_GRACE = 120
 ESLOGGER_RESPAWNS = 3
@@ -4016,8 +4053,10 @@ def _eslogger_problem(prev_runs, lines):
         info = _launchd_job(ESLOGGER_JOB)
     except Exception as _e:
         _log_exc('eslogger_launchd', _e, every=600)
-    if info and not info.get('loaded'):
-        return 'launchd job is not loaded', info
+    if not info:
+        return 'service status unavailable', info
+    if not info.get('loaded'):
+        return (f"{info['unit']} unavailable" if 'unit' in info else 'launchd job is not loaded'), info
     if any(_ES_REFUSED in l for l in lines):
         return ('Endpoint Security refused the client: the Python it runs under '
                 'needs Full Disk Access'), info
@@ -4063,7 +4102,7 @@ def eslogger_watch():
 # critical alert and turns the scanners control red once it has lasted
 # CODEGRAPH_GRACE (a refresh takes ~45 min).
 CODEGRAPH_REFRESH_JOB = 'system/com.aetherclaude.codegraph-refresh'
-CODEGRAPH_SRC = '/Users/aetherclaude/workspace/AetherSDR'
+CODEGRAPH_SRC = AC_WORKSPACE
 CODEGRAPH_CHECK_SECS = 300
 CODEGRAPH_GRACE = 1800
 CODEGRAPH_MAX_AGE = 26 * 3600
@@ -4073,6 +4112,8 @@ def _codegraph_problem(info, recorded, current, extracted_at, now):
     """(kind, reason) when the code graph needs attention, else None. info is
     launchd's view of the refresh job; recorded/current the indexed and live
     HEAD; extracted_at the graph's build time (ISO, UTC)."""
+    if not info or info.get('loaded') is False:
+        return ('unavailable', 'code graph refresh service status unavailable')
     if not recorded or not current or recorded == current:
         return None
     if str(info.get('state', '')).strip() == 'running':
@@ -4251,8 +4292,7 @@ def _scan_rings_once(ring_stats):
     without the global lock and scan_rings publishes the result."""
     # Ring 1: pf firewall (macOS) — read from root helper
     try:
-        with open('/Users/aetherclaude/logs/pf-blocked-count') as pff:
-            ring_stats['r1_packets_blocked'] = int(pff.read().strip() or 0)
+        ring_stats['r1_packets_blocked'] = _firewall_count()
     except: pass
 
     # Agent service status
@@ -4275,8 +4315,8 @@ def _scan_rings_once(ring_stats):
 
     # Ring 3: OS isolation — count agent processes + eslogger events
     try:
-        total_procs = int(sh("ps -ax | wc -l") or 0)
-        agent_procs = int(sh(f"ps -U {AETHERCLAUDE_UID} | wc -l") or 0)
+        total_procs = int(sh("ps -A -o pid= | wc -l") or 0)
+        agent_procs = int(sh(f"ps -U {AETHERCLAUDE_UID} -o pid= | wc -l") or 0)
         ring_stats['r3_agent_procs'] = agent_procs
         ring_stats['r3_total_procs'] = total_procs
         # Count eslogger-captured events (EXEC, FORK, EXIT, etc.)
@@ -4288,11 +4328,10 @@ def _scan_rings_once(ring_stats):
 
     # Ring 4: systemd — count sandboxed runs + uptime
     try:
-        runs = sh("grep -c 'Agent run starting' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
-        ring_stats['r4_sandboxed_runs'] = int(runs) if runs.strip().isdigit() else 0
-        # Timer uptime
-        since = sh("stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' /Users/aetherclaude/logs/orchestrator.log 2>/dev/null")
-        ring_stats['r4_timer_since'] = since[:16] if since else ''
+        with open(ORCHESTRATOR_LOG, 'rb') as log:
+            ring_stats['r4_sandboxed_runs'] = sum(b'Agent run starting' in line for line in log)
+            modified = datetime.fromtimestamp(os.fstat(log.fileno()).st_mtime)
+            ring_stats['r4_timer_since'] = modified.strftime('%Y-%m-%d %H:%M')
     except: pass
 
     # Ring 6: Cisco Scanners (CodeGuard + MCP Scanner + Skill Scanner)
@@ -4458,8 +4497,8 @@ def _scan_rings_once(ring_stats):
         # persisted rows survive between events. First dashboard
         # cycle still triggers a scan because _last_skills_mtime=0.
         # Cuts ~5,760 unnecessary scanner exec/day.
-        skills_dir = '/Users/aetherclaude/skills'
-        workspace_cmds = '/Users/aetherclaude/workspace/AetherSDR/.claude/commands'
+        skills_dir = f'{AC_HOME}/skills'
+        workspace_cmds = f'{AC_WORKSPACE}/.claude/commands'
         global _last_skills_mtime
 
         if os.path.isdir(skills_dir):
@@ -4544,7 +4583,7 @@ def _scan_rings_once(ring_stats):
 
     # AIBOM: read C++ AI Bill of Materials
     try:
-        aibom_file = '/Users/aetherclaude/logs/aibom-latest.json'
+        aibom_file = f'{AC_LOGS}/aibom-latest.json'
         if os.path.exists(aibom_file):
             with open(aibom_file) as af:
                 aibom = json.load(af)
@@ -4577,7 +4616,7 @@ def _scan_rings_once(ring_stats):
 
     # Antares Detector: read the latest localization verdict.
     try:
-        ant_file = '/Users/aetherclaude/logs/antares-latest.json'
+        ant_file = f'{AC_LOGS}/antares-latest.json'
         if os.path.exists(ant_file):
             with open(ant_file) as af:
                 ant = json.load(af)
@@ -4668,7 +4707,7 @@ def _scan_rings_once(ring_stats):
 
     # Ring 5: Claude Code permissions
     try:
-        with open('/Users/aetherclaude/.claude/settings.json') as f:
+        with open(f'{AC_HOME}/.claude/settings.json') as f:
             s = json.load(f)
             ring_stats['r5_denied_tools'] = len(s.get('permissions', {}).get('deny', []))
     except: pass
@@ -4709,7 +4748,7 @@ def _scan_rings_once(ring_stats):
     # Ring 9: PR stats from GitHub via app token
     try:
         import urllib.request
-        token = sh('HTTPS_PROXY=http://127.0.0.1:8888 /Users/aetherclaude/bin/github-app-token.sh')
+        token = sh(f'HTTPS_PROXY=http://127.0.0.1:8888 {AC_BIN}/github-app-token.sh')
         bot_logins = os.environ.get('BOT_USERNAME', 'aethersdr-agent[bot]')
         if token:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': 'http://127.0.0.1:8888'}))
@@ -5036,7 +5075,7 @@ def _parse_record_ts(ts_str):
 
 
 TOKENOMICS_EPOCH_FILE = os.environ.get(
-    'TOKENOMICS_EPOCH_FILE', '/Users/aetherclaude/data/tokenomics-epoch')
+    'TOKENOMICS_EPOCH_FILE', f'{AC_DATA}/tokenomics-epoch')
 
 def _tokenomics_epoch():
     """Optional reset baseline. If data/tokenomics-epoch holds an ISO
@@ -5071,7 +5110,7 @@ def _tokenomics_epoch():
 # to the displayed token/cost totals, and their events are already persisted in
 # events.db, so the dashboard loses no data.
 SESSION_ARCHIVE_DIR = os.environ.get(
-    'SESSION_ARCHIVE_DIR', '/Users/aetherclaude/.claude/projects-archive')
+    'SESSION_ARCHIVE_DIR', f'{AC_HOME}/.claude/projects-archive')
 SESSION_RETENTION_DAYS = int(os.environ.get('SESSION_RETENTION_DAYS', '30'))
 SESSION_ARCHIVE_INTERVAL_SECS = 86400  # daily
 
@@ -5497,7 +5536,7 @@ def _tail_rotation_check(f, path, inode):
 def tail_tinyproxy_log():
     """Watch tinyproxy log for proxy connections and denials."""
     import subprocess, re, platform
-    logfile = '/Users/aetherclaude/logs/tinyproxy-access.log'
+    logfile = PROXY_LOG
     import time as _time
     while not os.path.exists(logfile):
         _time.sleep(5)
@@ -5538,33 +5577,12 @@ def tail_tinyproxy_log():
                 # in the live feed.
                 ring_stats['r2_allowed'] += 1
 
-def tail_nftables_log():
-    """Watch pf log for blocked packets. On macOS, Ring 1 uses pfctl counters instead."""
-    return  # pf counters are read in scan_rings() — no live log tailing needed on macOS
-    import subprocess, re, time as _time
-    for line in proc.stdout:
-        line = line.strip()
-        if not line or 'block' not in line:
-            continue
-        with lock:
-            ts = now_utc_iso()
-            # Parse tcpdump pflog output: "... block out ... > dst.port: ..."
-            dst = ''
-            m = re.search(r'> (\S+?)[\.:]\s', line)
-            if m: dst = m.group(1)
+def _firewall_count():
+    with open(FIREWALL_COUNT) as counter:
+        if LINUX and time.time() - os.fstat(counter.fileno()).st_mtime > 45:
+            raise ValueError('stale nftables counter')
+        return int(counter.read().strip())
 
-            entry = {
-                'time': ts,
-                'type': 'BLOCK',
-                'uid': 965,
-                'binary': 'pf',
-                'args': f"Outbound blocked: {dst}" if dst else f"Blocked: {line[:80]}",
-                'policy': 'pf-firewall',
-                'is_agent': True,
-                'source': 'nftables'
-            }
-            append_event(entry)
-            stats['alerts'].append({'time': entry['time'], 'msg': f"FIREWALL: Blocked {detail}", 'severity': 'high'})
 
 # --- Session→trace correlation (leveraged by --worktree wiring) ---
 # Each orchestrator runs claude with cwd = $WORKSPACE/.claude/worktrees/<lock_key>,
@@ -5577,7 +5595,7 @@ _session_trace = {}  # filepath -> (trace_id, lock_key); stable for file lifetim
 _WORKTREE_RE = re.compile(r'--claude-worktrees-(.+)$')
 # run-agent.sh records <session id> -> trace id here before it starts Claude
 # (run_claude), and the session's transcript is named after that ID.
-SESSION_TRACE_DIR = '/Users/aetherclaude/state/session-trace'
+SESSION_TRACE_DIR = f'{AC_STATE}/session-trace'
 _SESSION_ID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 def _session_id_of(filepath):
@@ -5630,7 +5648,7 @@ def _session_trace_lookup(filepath):
         return None, None
     lk = m.group(1)
     try:
-        with open(f'/Users/aetherclaude/state/trace-id.{lk}') as f:
+        with open(f'{AC_STATE}/trace-id.{lk}') as f:
             tid = f.read().strip() or None
     except (FileNotFoundError, PermissionError, OSError):
         tid = None
@@ -5848,7 +5866,7 @@ def tail_sessions():
         except Exception as _e: _log_exc('tail_sessions', _e)
         time.sleep(2)
 
-DEFENSECLAW_AUDIT_LOG = '/Users/aetherclaude/.defenseclaw/gateway.jsonl'
+DEFENSECLAW_AUDIT_LOG = f'{AC_HOME}/.defenseclaw/gateway.jsonl'
 
 def tail_defenseclaw_audit(logfile):
     """Tail the DefenseClaw v7 OTel-schema gateway audit log and surface
@@ -11916,7 +11934,7 @@ class H(BaseHTTPRequestHandler):
                     f'<pre style="text-align:left;display:inline-block;background:#1a1a2a;padding:12px;border-radius:6px">'
                     f'sudo -u aetherclaude bash -lc \\\n'
                     f'  &quot;GRAPHIFY_VIZ_NODE_LIMIT=10000 graphify cluster-only \\\n'
-                    f'   /Users/aetherclaude/workspace/AetherSDR/src&quot;</pre>'
+                    f'   {AC_WORKSPACE}/src&quot;</pre>'
                     f'<p style="color:#607080;font-size:11px;margin-top:20px">Error: {ex}</p>'
                     f'</body></html>'.encode())
             return
@@ -12392,7 +12410,7 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({'error': str(ex)}).encode())
                 return
             recorded = (meta.get('src_head_sha') or '').strip()
-            src_path = '/Users/aetherclaude/workspace/AetherSDR'
+            src_path = AC_WORKSPACE
             current = ''
             commits_behind = 0
             reason = ''
@@ -12486,7 +12504,7 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({'error': str(ex)}).encode())
         elif self.path == '/agent-sbom.json':
             try:
-                with open('/Users/aetherclaude/logs/agent-sbom.cdx.json', 'r') as sf:
+                with open(f'{AC_LOGS}/agent-sbom.cdx.json', 'r') as sf:
                     data = sf.read().encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -12498,7 +12516,7 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers()
         elif self.path == '/sbom.json':
             try:
-                with open('/Users/aetherclaude/logs/sbom.cdx.json', 'r') as sf:
+                with open(f'{AC_LOGS}/sbom.cdx.json', 'r') as sf:
                     data = sf.read().encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -12514,7 +12532,7 @@ class H(BaseHTTPRequestHandler):
             fname = self.path.lstrip('/')
             ctype = 'application/json' if fname.endswith('.json') else 'text/markdown; charset=utf-8'
             try:
-                with open(f'/Users/Shared/aetherclaude/data/{fname}', 'rb') as sf:
+                with open(f'{CODEGRAPH_DIR}/{fname}', 'rb') as sf:
                     data = sf.read()
                 self.send_response(200)
                 self.send_header('Content-Type', ctype)
@@ -12529,7 +12547,7 @@ class H(BaseHTTPRequestHandler):
             # counts). Reads the pack json; graceful empty on absence.
             summary = {'available': False}
             try:
-                with open('/Users/Shared/aetherclaude/data/repo-context.json') as sf:
+                with open(f'{CODEGRAPH_DIR}/repo-context.json') as sf:
                     pk = json.load(sf)
                 l0 = pk.get('l0_repo_card', {})
                 cats = (pk.get('l2_security', {}) or {}).get('categories', {})
@@ -14131,6 +14149,9 @@ a{{color:#0a6aba}}
                 self.wfile.write(f'error: {ex}'.encode())
             return
         elif self.path == '/webhook':
+            if SHADOW or not WEBHOOK_SECRET:
+                self.send_error(503, 'Webhook intake disabled')
+                return
             import hmac, hashlib, uuid
             global _last_webhook_trigger
             content_length = int(self.headers.get('Content-Length', 0))
@@ -14150,6 +14171,14 @@ a{{color:#0a6aba}}
                 payload = json.loads(body)
             except:
                 self.send_response(400); self.end_headers(); self.wfile.write(b'Bad JSON'); return
+            # An App can deliver events for multiple installations to one URL.
+            # Reject unrelated deliveries before recording or dispatching them.
+            repository = payload.get('repository') if isinstance(payload, dict) else None
+            repo = repository.get('full_name') if isinstance(repository, dict) else None
+            if not isinstance(repo, str) or repo.casefold() != MAIN_CI_REPO.casefold():
+                self.send_response(204)
+                self.end_headers()
+                return
             action = payload.get('action', '')
             # Job lifecycle events only feed the active-jobs table:
             # they are high volume, start no agent run, and are not kept.
@@ -14352,7 +14381,7 @@ a{{color:#0a6aba}}
             if is_mention:
                 try:
                     mention_issue = payload.get('issue', payload.get('pull_request', {})).get('number', '')
-                    with open(f'/Users/aetherclaude/state/mention.{lock_key}', 'w') as mf:
+                    with open(f'{AC_STATE}/mention.{lock_key}', 'w') as mf:
                         mf.write(str(mention_issue))
                 except Exception as _e: _log_exc('webhook.mention_write', _e)
             # Stash the trigger event type so run-agent.sh can route to only
@@ -14365,7 +14394,7 @@ a{{color:#0a6aba}}
                     label_name = (payload.get('label') or {}).get('name', '')
                     if label_name:
                         trigger_str += f":{label_name}"
-                with open(f'/Users/aetherclaude/state/trigger-event.{lock_key}', 'w') as tf:
+                with open(f'{AC_STATE}/trigger-event.{lock_key}', 'w') as tf:
                     tf.write(trigger_str)
             except Exception as _e: _log_exc('webhook.trigger_write', _e)
             # Skip when adopted_running — the running orchestrator for
@@ -14373,35 +14402,36 @@ a{{color:#0a6aba}}
             # write or spawn again.
             if not adopted_running:
                 try:
-                    with open(f'/Users/aetherclaude/state/trace-id.{lock_key}', 'w') as tf:
+                    with open(f'{AC_STATE}/trace-id.{lock_key}', 'w') as tf:
                         tf.write(trace_id)
                 except Exception as _e: _log_exc('webhook.traceid_write', _e)
-            # Trigger the orchestrator. Direct subprocess.Popen instead of
-            # `launchctl kickstart` because launchd enforces one-instance-
-            # per-service, which would block parallelism. Forking
-            # run-agent.sh directly lets multiple per-issue orchestrators
-            # run concurrently. lock_key is passed as argv so run-agent.sh
-            # knows which scoped state files to read.
+            # Each Linux run lives in its own unit so dashboard restarts
+            # leave active jobs and their shared PID locks intact.
             if not adopted_running:
                 try:
-                    import subprocess
-                    # OTEL_* in the dashboard's environment configures its own
-                    # telemetry, not the agent's: run-agent.sh sets its own.
-                    subprocess.Popen(
-                        ['/Users/aetherclaude/bin/run-agent.sh', lock_key],
-                        env={k: v for k, v in os.environ.items() if not k.startswith('OTEL_')},
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
+                    if LINUX:
+                        from ac_request import request_job
+                        request_job(lock_key)
+                    else:
+                        subprocess.Popen(
+                            [f'{AC_BIN}/run-agent.sh', lock_key],
+                            env={k: v for k, v in os.environ.items() if not k.startswith('OTEL_')},
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                except Exception as exc:
+                    _log_exc('agent_dispatch', exc)
+                    self.send_error(503, 'Agent dispatch unavailable')
+                    return
+                else:
                     with lock:
                         entry = {'time': now_utc_iso(), 'type': 'WEBHOOK', 'uid': 0,
                                  'binary': 'trigger', 'args': f'Agent triggered ({lock_key}) by {event_type}: {summary[:60]}',
                                  'policy': '', 'is_agent': True, 'source': 'webhook',
                                  'trace_id': trace_id}
                         append_event(entry)
-                except: pass
                 self.send_response(200); self.end_headers(); self.wfile.write(b'Triggered')
             else:
                 # Burst-adopted into the same-key orch already running.
@@ -14528,7 +14558,7 @@ for _m in ('GET', 'POST'):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='0.0.0.0');p.add_argument('--log',default='/Users/aetherclaude/logs/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');p.add_argument('--ao-requeue',metavar='SINCE',help='queue every agent run recorded since SINCE (UTC ISO time) to be checked in Agent Observability and sent again if blank or partial, then exit');p.add_argument('--ao-requeue-whole',action='store_true',help='with --ao-requeue: send every run again, whole or not');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8080);p.add_argument('--bind',default='127.0.0.1' if LINUX else '0.0.0.0');p.add_argument('--log',default=f'{AC_LOGS}/tetragon.log');p.add_argument('--ao-forward',action='store_true',help='forward one agent run (JSON on stdin) to Agent Observability and exit');p.add_argument('--ao-requeue',metavar='SINCE',help='queue every agent run recorded since SINCE (UTC ISO time) to be checked in Agent Observability and sent again if blank or partial, then exit');p.add_argument('--ao-requeue-whole',action='store_true',help='with --ao-requeue: send every run again, whole or not');a=p.parse_args()
     if a.ao_forward:
         _ao_forward_child()
         return
@@ -14544,26 +14574,25 @@ def main():
     except Exception as _e:
         _log_exc('migrate_eslogger_rows', _e)
     load_memory_buffer()
-    threading.Thread(target=tail_nftables_log,daemon=True).start()
     threading.Thread(target=tail_sessions,daemon=True).start()
     threading.Thread(target=tail_orchestrator_skills,args=(ORCHESTRATOR_LOG,),daemon=True).start()
     threading.Thread(target=tail_defenseclaw_audit,args=(DEFENSECLAW_AUDIT_LOG,),daemon=True).start()
     threading.Thread(target=tail_claude_transcripts,daemon=True).start()
     threading.Thread(target=tail_tinyproxy_log,daemon=True).start()
-    for target,fn in [(a.log,tail_log),(VALIDATION_LOG,tail_validation_log),(MCP_AUDIT_LOG,tail_mcp_audit)]:
+    if not LINUX:
+        threading.Thread(target=tail_log, args=(a.log,), daemon=True).start()
+    for target,fn in [(VALIDATION_LOG,tail_validation_log),(MCP_AUDIT_LOG,tail_mcp_audit)]:
         threading.Thread(target=fn,args=(target,),daemon=True).start()
     threading.Thread(target=scan_tokens,daemon=True).start()
     threading.Thread(target=scan_rings,daemon=True).start()
-    threading.Thread(target=main_ci_poller,daemon=True).start()
-    threading.Thread(target=active_jobs_poller,daemon=True).start()
-    threading.Thread(target=mirror_watch,daemon=True).start()
-    threading.Thread(target=otel_metrics_exporter,daemon=True).start()
+    if not SHADOW:
+        for worker in (main_ci_poller, active_jobs_poller, mirror_watch, otel_metrics_exporter,
+                       _operating_notes_loop, ao_resend_worker):
+            threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=dc_gateway_watch,daemon=True).start()
     threading.Thread(target=eslogger_watch,daemon=True).start()
     threading.Thread(target=codegraph_watch,daemon=True).start()
     threading.Thread(target=webhook_intake_watch,daemon=True).start()
-    threading.Thread(target=_operating_notes_loop,daemon=True).start()
-    threading.Thread(target=ao_resend_worker,daemon=True).start()
     threading.Thread(target=db_batch_writer,daemon=True).start()
     threading.Thread(target=db_pruner,daemon=True).start()
     threading.Thread(target=session_archiver,daemon=True).start()

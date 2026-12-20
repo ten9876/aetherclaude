@@ -1,0 +1,13 @@
+# Match the native build host's Qt and LLVM, including clang.cindex.
+FROM archlinux:base
+RUN pacman -Syu --noconfirm --needed clang gcc cmake ninja pkgconf autoconf automake libtool make git curl patch \
+    qt6-base qt6-multimedia qt6-websockets qt6-serialport qt6-shadertools qt6-tools qt6-declarative qt6-svg qt6-5compat qt6-charts qtkeychain-qt6 \
+    alsa-lib fftw hidapi portaudio pipewire libpulse opus mosquitto \
+    python python-networkx python-numpy python-pip python-setuptools && \
+    python -m venv --system-site-packages /opt/graph && \
+    /opt/graph/bin/python -m pip install --no-deps python-louvain==0.16 && \
+    /opt/graph/bin/python -c 'from clang.cindex import Index; import networkx, community; Index.create()' && \
+    pacman -Scc --noconfirm
+ENV PATH="/opt/graph/bin:${PATH}" AC_SYSTEM_QT=1
+COPY codegraph-run.sh /codegraph-run.sh
+ENTRYPOINT ["/bin/bash"]

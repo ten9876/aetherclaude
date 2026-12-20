@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly DefenseClaw credential rotation
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+
+[Install]
+WantedBy=timers.target

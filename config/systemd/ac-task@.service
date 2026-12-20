@@ -1,0 +1,30 @@
+[Unit]
+Description=Scheduled AetherClaude job %i
+RequiresMountsFor=/srv/aetherclaude /home/aetherclaude
+Requires=ac-firewall.service tinyproxy.service
+After=ac-firewall.service tinyproxy.service network.target
+ConditionPathExists=/etc/aetherclaude/production-enabled
+
+[Service]
+Type=oneshot
+Slice=ac-agents.slice
+User=aetherclaude
+Group=aetherclaude
+WorkingDirectory=/srv/aetherclaude/repo
+Environment=PATH=/srv/aetherclaude/repo/.venv/bin:/home/aetherclaude/.local/bin:/usr/local/bin:/usr/bin
+Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+Environment=CODEGRAPH_DB=/srv/aetherclaude/graph/codegraph.db EVENTS_DB=/srv/aetherclaude/data/events.db AETHERSDR_ROOT=/srv/aetherclaude/workspace/AetherSDR
+Environment=AETHER_EVAL_DATASETS=/srv/aetherclaude/data/eval-datasets
+ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/scheduled-task.sh %i
+TimeoutStartSec=4h
+Nice=10
+UMask=0077
+MemoryMax=8G
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/aetherclaude /srv/aetherclaude/data /srv/aetherclaude/logs /srv/aetherclaude/state /srv/aetherclaude/worktrees /srv/aetherclaude/workspace /run/aetherclaude
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule AetherClaude contributors
+
+[Timer]
+OnCalendar=hourly
+Unit=ac-task@contributors.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

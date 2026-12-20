@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule AetherClaude vt-scan
+
+[Timer]
+OnCalendar=06:00
+Unit=ac-task@vt-scan.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

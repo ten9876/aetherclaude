@@ -14,11 +14,12 @@
 #   run-eval.sh --flow review       # one flow
 #   run-eval.sh --datasets DIR      # default .galileo/datasets
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
 
 [ -f "$HOME/.env" ] && set -a && . "$HOME/.env" && set +a || true
 
 DATASETS="${AETHER_EVAL_DATASETS:-.galileo/datasets}"
-SKILLS_DIR="${AETHER_SKILLS_DIR:-/Users/aetherclaude/skills}"
+SKILLS_DIR="${AETHER_SKILLS_DIR:-$AC_HOME/skills}"
 DASHBOARD="${AETHER_DASHBOARD_URL:-http://localhost:8080/api/eval-ingest}"
 ONLY_FLOW=""
 while [ $# -gt 0 ]; do
@@ -35,8 +36,8 @@ export DATASETS SKILLS_DIR DASHBOARD ONLY_FLOW
 # fall back to system python3 (scoring + dashboard POST work without galileo).
 EVAL_PYTHON="${AETHER_EVAL_PYTHON:-}"
 if [ -z "$EVAL_PYTHON" ]; then
-    if [ -x /Users/Shared/aetherclaude/.venv/bin/python3 ]; then
-        EVAL_PYTHON=/Users/Shared/aetherclaude/.venv/bin/python3
+    if [ -x "$AC_VENV/bin/python3" ]; then
+        EVAL_PYTHON="$AC_VENV/bin/python3"
     else
         EVAL_PYTHON=python3
     fi

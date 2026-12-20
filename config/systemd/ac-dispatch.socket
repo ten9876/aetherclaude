@@ -1,0 +1,13 @@
+[Unit]
+Description=AetherClaude local job requests
+
+[Socket]
+ListenStream=/run/ac-dispatch.sock
+SocketUser=root
+SocketGroup=aetherclaude
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

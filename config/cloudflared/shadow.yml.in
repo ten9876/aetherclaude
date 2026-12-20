@@ -1,0 +1,17 @@
+tunnel: "@TUNNEL_ID@"
+protocol: http2
+edge-ip-version: "4"
+metrics: 127.0.0.1:20242
+ingress:
+  - hostname: @SHADOW_HOSTNAME@
+    path: ^/(webhook|defenseclaw-webhook|api/(ingest|eval-ingest))(/|$)
+    service: http_status:404
+  - hostname: @SHADOW_HOSTNAME@
+    service: http://127.0.0.1:8080
+    originRequest:
+      access:
+        required: true
+        teamName: "@ACCESS_TEAM@"
+        audTag:
+          - "@ACCESS_AUD@"
+  - service: http_status:404

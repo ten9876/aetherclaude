@@ -1,0 +1,17 @@
+[Unit]
+Description=Validate an AetherClaude job request
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/dispatch.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=15
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX

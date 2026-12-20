@@ -8,15 +8,15 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const crypto = require('crypto');
-const url = require('url');
 const { execFileSync } = require('child_process');
 
 const UPSTREAM_REPO = 'aethersdr/AetherSDR';
 const FORK_OWNER = 'AetherClaude';
-const ENV_FILE = '/Users/aetherclaude/.env';
-const APP_KEY_FILE = '/Users/aetherclaude/.github-app-key.pem';
-const AUDIT_LOG = '/Users/aetherclaude/logs/mcp-audit.log';
-const PROXY = process.env.HTTPS_PROXY || '';
+const HOME = require('os').homedir();
+const ENV_FILE = `${HOME}/.env`;
+const APP_KEY_FILE = `${HOME}/.github-app-key.pem`;
+const AUDIT_LOG = process.platform === 'linux' ? '/srv/aetherclaude/logs/mcp-audit.log' : `${HOME}/logs/mcp-audit.log`;
+const PROXY = process.env.HTTPS_PROXY || 'http://127.0.0.1:8888';
 const MAX_COMMENT_LENGTH = 32000;  // GitHub accepts up to 65536
 const MAX_PR_BODY_LENGTH = 8000;
 
@@ -86,7 +86,7 @@ function validateContent(text, maxLen) {
 // {issue_comment, pr_review, pr_description, discussion_comment}.
 function attachCostFooter(body, kind, target) {
     try {
-        return execFileSync('/Users/aetherclaude/bin/bot-cost.py', [
+        return execFileSync(`${HOME}/bin/bot-cost.py`, [
             'wrap',
             '--kind', kind,
             '--target', target,
@@ -98,7 +98,7 @@ function attachCostFooter(body, kind, target) {
 }
 function backfillCostUrl(target, urlStr) {
     try {
-        execFileSync('/Users/aetherclaude/bin/bot-cost.py', [
+        execFileSync(`${HOME}/bin/bot-cost.py`, [
             'backfill-url', '--target', target, '--url', urlStr,
         ], { stdio: 'ignore' });
     } catch(e) { /* audit-only; non-fatal */ }
@@ -136,10 +136,8 @@ function makeJWT() {
 async function getAppToken() {
     if (cachedToken && Date.now() < cachedExpiry) return cachedToken;
     const jwt = makeJWT();
-    const installs = await ghAPI('GET','/app/installations',null,jwt,true);
-    // Pick the upstream (aethersdr org) installation, not the fork
-    const upstream = installs.find(i => i.account.login === UPSTREAM_REPO.split('/')[0]) || installs[0];
-    const tok = await ghAPI('POST',`/app/installations/${upstream.id}/access_tokens`,{permissions:{contents:'write',issues:'write',pull_requests:'write',actions:'read',metadata:'read'}},jwt,true);
+    const upstream = await ghAPI('GET', `/repos/${UPSTREAM_REPO}/installation`, null, jwt, true);
+    const tok = await ghAPI('POST',`/app/installations/${upstream.id}/access_tokens`,{repositories:[UPSTREAM_REPO.split('/')[1]],permissions:{contents:'write',issues:'write',pull_requests:'write',actions:'read',metadata:'read'}},jwt,true);
     cachedToken = tok.token; cachedExpiry = Date.now() + 50*60*1000;
     return cachedToken;
 }
@@ -147,7 +145,7 @@ async function getAppToken() {
 // --- Native HTTPS through proxy (NO curl, NO subprocess) ---
 function ghAPI(method, path, body, token, bearer) {
     return new Promise((resolve, reject) => {
-        const p = url.parse(PROXY);
+        const p = new URL(PROXY);
         const cr = http.request({host:p.hostname,port:parseInt(p.port)||8888,method:'CONNECT',path:'api.github.com:443'});
         cr.on('connect',(res,sock) => {
             if (res.statusCode !== 200) { reject(new Error(`Proxy CONNECT ${res.statusCode}`)); return; }
@@ -168,7 +166,7 @@ function ghAPI(method, path, body, token, bearer) {
 }
 function ghDiff(path, token) {
     return new Promise((resolve, reject) => {
-        const p = url.parse(PROXY);
+        const p = new URL(PROXY);
         const cr = http.request({host:p.hostname,port:parseInt(p.port)||8888,method:'CONNECT',path:'api.github.com:443'});
         cr.on('connect',(res,sock) => {
             if (res.statusCode !== 200) { reject(new Error(`Proxy CONNECT ${res.statusCode}`)); return; }

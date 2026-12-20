@@ -1,0 +1,23 @@
+[Unit]
+Description=AetherClaude network events and firewall counters
+Requires=ac-firewall.service
+Wants=ac-dashboard.service
+After=ac-firewall.service ac-dashboard.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/linux-bridge.py network
+EnvironmentFile=/etc/aetherclaude/ingest.env
+Restart=always
+RestartSec=3
+RuntimeDirectory=ac-netlog
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

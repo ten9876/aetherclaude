@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Antares full-repo sweep — run the Detector across a CWE list, N passes each,
 # union the candidates (with a confidence tally), optionally fuzz-validate the
 # ones that have a harness, and write a report.
@@ -20,12 +20,16 @@
 #   ANTARES_SWEEP_MAX_COMMANDS (15), ANTARES_SWEEP_VALIDATE (1),
 #   ANTARES_SWEEP_FUZZ_SECONDS (40), ANTARES_SWEEP_REPO.
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh" || exit 1
+if (( BASH_VERSINFO[0] < 4 )); then
+    exec "$TOOL_BASH" "$0" "$@"
+fi
 
-REPO="${ANTARES_SWEEP_REPO:-/Users/aetherclaude/workspace/AetherSDR}"
-DETECTOR="/Users/aetherclaude/bin/antares-detector.py"
-FUZZER="/Users/aetherclaude/bin/fuzz-finding.sh"
-OUTDIR="/Users/aetherclaude/data/antares/sweeps"
-LOG="/Users/Shared/aetherclaude/logs/antares-sweep.log"
+REPO="${ANTARES_SWEEP_REPO:-$AC_WORKSPACE}"
+DETECTOR="$AC_BIN/antares-detector.py"
+FUZZER="$AC_BIN/fuzz-finding.sh"
+OUTDIR="$AC_DATA/antares/sweeps"
+LOG="$AC_LOGS/antares-sweep.log"
 PASSES="${ANTARES_SWEEP_PASSES:-3}"
 CONCURRENCY="${ANTARES_SWEEP_CONCURRENCY:-1}"
 MAX_COMMANDS="${ANTARES_SWEEP_MAX_COMMANDS:-15}"
@@ -75,7 +79,7 @@ curl -sf -o /dev/null --max-time 3 http://127.0.0.1:11434/api/tags 2>/dev/null |
     log "model server down — abort"; exit 0; }
 
 # Single-instance lock (mkdir is atomic).
-LOCKDIR="/tmp/antares-sweep.lock"
+LOCKDIR="$AC_RUN/antares-sweep.lock"
 mkdir "$LOCKDIR" 2>/dev/null || { log "a sweep is already running — abort"; exit 0; }
 WORK="$(mktemp -d -t antares-sweep.XXXXXX)"
 trap 'rmdir "$LOCKDIR" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -90,7 +94,7 @@ started=$(date +%s)
 
 run_one() {
     local cwe="$1" pass="$2"
-    /usr/bin/python3 "$DETECTOR" --repo "$REPO" --cwe "$cwe" \
+    "$TOOL_PYTHON" "$DETECTOR" --repo "$REPO" --cwe "$cwe" \
         --context "Repository-wide sweep for ${cwe}: ${DESC[$cwe]}. Locate source files that contain this vulnerability class." \
         --issue "sweep" --max-commands "$MAX_COMMANDS" \
         > "$WORK/run-${cwe}-p${pass}.json" 2>/dev/null || echo '{}' > "$WORK/run-${cwe}-p${pass}.json"
@@ -107,7 +111,7 @@ wait
 log "detector runs complete ($(( $(date +%s) - started ))s) — aggregating"
 
 # Union candidates across every (cwe × pass) run into a ranked report.
-/usr/bin/python3 - "$WORK" "$REPORT" "$TS" "$HEAD" "$PASSES" "${#DESC[@]}" <<'PY'
+"$TOOL_PYTHON" - "$WORK" "$REPORT" "$TS" "$HEAD" "$PASSES" "${#DESC[@]}" <<'PY'
 import json, glob, os, sys
 work, report, ts, head, passes, ncwe = sys.argv[1:7]
 cand = {}   # file -> {cwes:set, hits:int, rationale:str}
@@ -146,8 +150,8 @@ PY
 # Fuzz-validate candidates that have a registered harness (advisory).
 if [ "$VALIDATE" = "1" ] && [ -x "$FUZZER" ]; then
     # Canonical live-clone tools dir (bin is a symlink farm into /Users/Shared).
-    tools="/Users/Shared/aetherclaude/tools/validator"; [ -d "$tools" ] || tools=""
-    llvm="$(/opt/homebrew/bin/brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)"
+    tools="$AC_ROOT/tools/validator"; [ -d "$tools" ] || tools=""
+    llvm="$TOOL_LLVM_PREFIX"
     if [ -n "$tools" ] && [ -x "$llvm/bin/clang++" ]; then
         # unique candidate files with a harness
         while IFS= read -r f; do

@@ -1,0 +1,2 @@
+# Shared PID locks must be visible to the dashboard and transient agent units.
+d /run/aetherclaude 0750 aetherclaude aetherclaude -

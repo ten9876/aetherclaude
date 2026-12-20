@@ -17,6 +17,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, '..', 'bin', 'mcp-config-otel.py')
+sys.path.insert(0, os.path.dirname(SCRIPT))
+from ac_host import HOST
 _FAILED = []
 
 
@@ -35,7 +37,7 @@ def main():
     d = tempfile.mkdtemp()
     cfg_path = os.path.join(d, 'mcp-servers.json')
     original = {'mcpServers': {
-        'aetherclaude-github': {'command': '/opt/homebrew/bin/node', 'args': ['/Users/aetherclaude/bin/github-mcp-server.js'],
+        'aetherclaude-github': {'command': HOST['TOOL_NODE'], 'args': [f'{HOST["AC_BIN"]}/github-mcp-server.js'],
                                 'env': {'KEEP_ME': '1'}},
         'codegraph': {'command': '/Users/Shared/aetherclaude/bin/codegraph-mcp.py'}}}
     with open(cfg_path, 'w') as f:
@@ -47,6 +49,9 @@ def main():
     cfg = json.load(open(cfg_path))
     check('not installed: plain start, untouched', 'unchanged' in p.stdout and cfg == original, p.stdout + p.stderr)
 
+    original['mcpServers']['aetherclaude-github']['command'] = '/obsolete/node'
+    with open(cfg_path, 'w') as f:
+        json.dump(original, f)
     os.makedirs(os.path.join(node_otel, '@splunk', 'otel'))
     open(os.path.join(node_otel, '@splunk', 'otel', 'package.json'), 'w').write('{}')
     p = run(cfg_path, node_otel, '--check')
@@ -54,8 +59,9 @@ def main():
     p = run(cfg_path, node_otel)
     cfg = json.load(open(cfg_path))
     gh = cfg['mcpServers']['aetherclaude-github']
-    check('installed: started through the preload', gh['args'] == ['--require', '/Users/aetherclaude/bin/mcp-otel-preload.js',
-                                                                    '/Users/aetherclaude/bin/github-mcp-server.js'], str(gh['args']))
+    check('uses host Node', gh['command'] == HOST['TOOL_NODE'])
+    check('installed: started through the preload', gh['args'] == ['--require', f'{HOST["AC_BIN"]}/mcp-otel-preload.js',
+                                                                    f'{HOST["AC_BIN"]}/github-mcp-server.js'], str(gh['args']))
     check('installed: OpenTelemetry env set, other env kept',
           gh['env'].get('OTEL_SERVICE_NAME') == 'aetherclaude-github-mcp' and gh['env'].get('NODE_PATH') == node_otel
           and gh['env'].get('OTEL_EXPORTER_OTLP_PROTOCOL') == 'http/protobuf' and gh['env'].get('KEEP_ME') == '1', str(gh['env']))
@@ -68,7 +74,7 @@ def main():
     run(cfg_path, node_otel)
     gh = json.load(open(cfg_path))['mcpServers']['aetherclaude-github']
     check('uninstalled again: back to a plain start, other env kept',
-          gh['args'] == ['/Users/aetherclaude/bin/github-mcp-server.js'] and gh.get('env') == {'KEEP_ME': '1'}, str(gh))
+          gh['args'] == [f'{HOST["AC_BIN"]}/github-mcp-server.js'] and gh.get('env') == {'KEEP_ME': '1'}, str(gh))
 
     if _FAILED:
         print(f"\n{len(_FAILED)} failure(s): {', '.join(_FAILED)}")

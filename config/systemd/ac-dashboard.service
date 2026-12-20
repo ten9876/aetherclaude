@@ -1,0 +1,30 @@
+[Unit]
+Description=AetherClaude dashboard
+RequiresMountsFor=/srv/aetherclaude
+Requires=ac-firewall.service tinyproxy.service
+After=ac-firewall.service tinyproxy.service network.target
+
+[Service]
+User=aetherclaude
+Group=aetherclaude
+WorkingDirectory=/srv/aetherclaude/repo
+Environment=AC_SHADOW=1
+Environment=PATH=/home/aetherclaude/.local/bin:/usr/local/bin:/usr/bin
+Environment=CODEGRAPH_DB=/srv/aetherclaude/graph/codegraph.db EVENTS_DB=/srv/aetherclaude/data/events.db AETHERSDR_ROOT=/srv/aetherclaude/workspace/AetherSDR
+Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=127.0.0.1,localhost,::1
+EnvironmentFile=/etc/aetherclaude/ingest.env
+ExecStart=/srv/aetherclaude/repo/.venv/bin/python3 -B /srv/aetherclaude/repo/bin/tetragon-dashboard.py --bind 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/aetherclaude/data /srv/aetherclaude/state /srv/aetherclaude/logs /run/aetherclaude
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

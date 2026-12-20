@@ -1,0 +1,20 @@
+[Unit]
+Description=AetherClaude loopback OpenTelemetry collector
+After=network.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=collector.yaml:/etc/aetherclaude/otelcol.yaml
+ExecStart=/usr/local/lib/aetherclaude-otel/otelcol --config %d/collector.yaml
+Restart=on-failure
+RestartSec=5
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=512M
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

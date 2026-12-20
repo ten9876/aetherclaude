@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh AetherClaude GitHub HTTPS ranges
+Requires=ac-firewall.service
+After=ac-firewall.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/refresh-github-ranges.py
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true

@@ -27,12 +27,13 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import ci_diagnose  # noqa: E402
+from ac_host import HOST
 
 REPO = 'aethersdr/AetherSDR'
 REPO_START = '2026-03-12T00:00:00Z'   # first backfill starts here
 CURSOR_OVERLAP = timedelta(minutes=10)
 OWNER, NAME = REPO.split('/')
-DB_PATH = os.environ.get('CONTRIBUTOR_DB', '/Users/aetherclaude/data/contributors.db')
+DB_PATH = os.environ.get('CONTRIBUTOR_DB', os.path.join(HOST['AC_DATA'], 'contributors.db'))
 MAINTAINERS = {'ten9876'}
 # Core dev team: shown with a shield badge. Doesn't affect scoring or who can
 # win (only the maintainer is excluded). Compared case-insensitively.
@@ -298,8 +299,10 @@ def db_open(path):
     # macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC makes
     # commits and checkpoints durable across a power loss. Both writers
     # (this collector and the dashboard's webhook store) open through here.
-    c.execute('PRAGMA fullfsync=ON')
-    c.execute('PRAGMA checkpoint_fullfsync=ON')
+    c.execute('PRAGMA synchronous=FULL')
+    if sys.platform == 'darwin':
+        c.execute('PRAGMA fullfsync=ON')
+        c.execute('PRAGMA checkpoint_fullfsync=ON')
     c.executescript(SCHEMA)
     for m in MIGRATIONS:
         try:
@@ -1774,7 +1777,7 @@ def main():
     db = db_open(DB_PATH)
     if a.cmd == 'collect':
         token = os.environ.get('GH_TOKEN') or subprocess.check_output(
-            ['/Users/aetherclaude/bin/github-app-token.sh'], text=True).strip()
+            [os.path.join(HOST['AC_BIN'], 'github-app-token.sh')], text=True).strip()
         gh = GH(token, os.environ.get('HTTPS_PROXY'), a.max_per_hour, db)
         since = a.since
         if not since:

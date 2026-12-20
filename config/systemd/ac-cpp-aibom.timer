@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule AetherClaude cpp-aibom
+
+[Timer]
+OnCalendar=03:15
+Unit=ac-task@cpp-aibom.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -34,16 +34,19 @@ import sqlite3
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
 CODEGRAPH_DB = os.environ.get(
     'CODEGRAPH_DB',
-    '/Users/Shared/aetherclaude/data/codegraph.db',
+    f'{HOST["AC_GRAPH"]}/codegraph.db',
 )
 # events.db is the dashboard's central event store. We write a
 # 'codegraph:blast' row keyed by AETHER_TRACE_ID so the agent-walk
 # view can correlate this hook run with its corresponding TOOL event.
 EVENTS_DB = os.environ.get(
     'EVENTS_DB',
-    '/Users/aetherclaude/data/events.db',
+    f'{HOST["AC_DATA"]}/events.db',
 )
 TRACE_ID = os.environ.get('AETHER_TRACE_ID', '')
 # Minimum risk_score to bother emitting the warning. Below this the

@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Shared Cisco DefenseClaw CodeGuard scanner.
 #
 # Scans the files changed since the merge-base with `main` in <scan_root> with
@@ -32,11 +32,16 @@ SCAN_ROOT="${1:-.}"
 SOURCE="${2:-agent}"
 REF="${3:-}"
 
-EVENTS_DB="${CODEGUARD_EVENTS_DB:-/Users/aetherclaude/data/events.db}"
-LATEST_JSON="${CODEGUARD_LATEST_JSON:-/Users/aetherclaude/logs/codeguard-latest.json}"
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh" || exit 1
+EVENTS_DB="${CODEGUARD_EVENTS_DB:-$AC_DATA/events.db}"
+LATEST_JSON="${CODEGUARD_LATEST_JSON:-$AC_LOGS/codeguard-latest.json}"
 # `defenseclaw-gateway scan code` runs against the real ~/.defenseclaw: since
 # 0.8.5 it requires the v8 config there and refuses an empty isolated HOME.
-CODEGUARD="/Users/aetherclaude/.local/bin/defenseclaw-gateway"
+CODEGUARD="$AC_HOME/.local/bin/defenseclaw-gateway"
+if [[ $OSTYPE == linux* ]]; then
+    export HOME="$AC_HOME/.connector-state"
+    CODEGUARD="$HOME/.local/bin/defenseclaw-gateway"
+fi
 
 emit_empty() { echo '{"findings":[],"errors":[]}'; exit 0; }
 

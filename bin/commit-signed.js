@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const HOME = process.env.HOME || '/Users/aetherclaude';
+const HOME = require('os').homedir();
 const UPSTREAM_REPO = 'aethersdr/AetherSDR';
 const [REPO_OWNER, REPO_NAME] = UPSTREAM_REPO.split('/');
 
@@ -99,9 +99,8 @@ async function main() {
     // 1. Get installation token (using App aethersdr org install)
     const env = loadEnv();
     const jwt = makeJWT(env);
-    const installs = await apiCall('GET', '/app/installations', null, jwt, true);
-    const inst = installs.find(i => i.account.login === 'aethersdr') || installs[0];
-    const perms = {permissions: {contents: 'write', pull_requests: 'write', metadata: 'read'}};
+    const inst = await apiCall('GET', `/repos/${UPSTREAM_REPO}/installation`, null, jwt, true);
+    const perms = {repositories: [UPSTREAM_REPO.split('/')[1]], permissions: {contents: 'write', pull_requests: 'write', metadata: 'read'}};
     const tokResp = await apiCall('POST', `/app/installations/${inst.id}/access_tokens`, perms, jwt, true);
     const token = tokResp.token;
 

@@ -100,6 +100,8 @@ class ReviewModelTests(unittest.TestCase):
                        REVIEW_TEST_ARGS=str(capture), HTTPS_PROXY='', HTTP_PROXY='', NO_PROXY='')
             command = '\n'.join([
                 'set -euo pipefail',
+                'AC_HOME="$HOME"',
+                'AC_STATE="$HOME/state"',
                 'CLAUDE_ALLOWED_TOOLS_DEFAULT=Read,Glob,Grep',
                 'CLAUDE_HARD_CEILING=60; CLAUDE_MAX_IDLE=60',
                 'log() { :; }',
@@ -182,7 +184,7 @@ class ReviewModelTests(unittest.TestCase):
         for name in ['batch-triage.sh', 'run-stale-triage.sh', 'run-release-notes.sh']:
             with self.subTest(script=name):
                 source = (ROOT / 'bin' / name).read_text()
-                invocation = re.search(r'claude -p .*?(?=\n[^\n]*[<>])', source, re.S)
+                invocation = re.search(r'(?:claude|"\$TOOL_CLAUDE") -p .*?(?=\n[^\n]*[<>])', source, re.S)
                 self.assertIsNotNone(invocation)
                 self.assertEqual(re.findall(r'--model\s+(\S+)', invocation.group()),
                                  ['claude-opus-5-5'])

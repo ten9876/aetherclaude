@@ -1,27 +1,26 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # AetherClaude Release Notes Compiler
 # Generates draft release notes from merged PRs since last tag.
 # Triggered manually: sudo systemctl start aetherclaude-release-notes
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
 
-export PATH="/Users/aetherclaude/bin:/Users/aetherclaude/.local/bin:/usr/bin"
-export HOME="/Users/aetherclaude"
-export HTTPS_PROXY=""
-export HTTP_PROXY=""
+export PATH="$AC_BIN:$AC_HOME/.local/bin:/usr/local/bin:/usr/bin"
+export HOME="$AC_HOME"
 export NO_PROXY="localhost,127.0.0.1"
 
-source /Users/aetherclaude/.env
+source "$AC_HOME/.env"
 
-WORKSPACE="/Users/aetherclaude/workspace/AetherSDR"
-LOGDIR="/Users/aetherclaude/logs"
+WORKSPACE="$AC_WORKSPACE"
+LOGDIR="$AC_LOGS"
 REPO="aethersdr/AetherSDR"
 
 mkdir -p "$LOGDIR"
 
 log() { echo "$(date "+%Y-%m-%dT%H:%M:%S") RELEASE: $1" >> "$LOGDIR/orchestrator.log"; }
 
-get_app_token() { /Users/aetherclaude/bin/github-app-token.sh 2>/dev/null; }
+get_app_token() { "$AC_BIN/github-app-token.sh" 2>/dev/null; }
 
 log "=== Release notes compilation starting ==="
 
@@ -106,14 +105,14 @@ env \
     -u GH_TOKEN -u GITHUB_TOKEN -u GH_APP_TOKEN -u GITHUB_APP_ID \
     HOME="$HOME" PATH="$PATH" \
     HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
-    claude -p "$PROMPT" \
+    "$TOOL_CLAUDE" -p "$PROMPT" \
         --model claude-opus-5-5 \
         --setting-sources user \
         --strict-mcp-config \
         --permission-mode bypassPermissions \
         --allowedTools "Read,Glob,Grep,Bash(git log *),Bash(git show *),Bash(git tag *)" \
         --disallowedTools "Edit,Write,Bash(sudo *),Bash(curl *),Bash(rm *),WebFetch,WebSearch" \
-        --mcp-config /Users/aetherclaude/.claude/mcp-servers.json \
+        --mcp-config "$AC_HOME/.claude/mcp-servers.json" \
     > "$RELEASE_LOG" 2>&1 || {
     log "ERROR: Release notes compilation failed"
     exit 1

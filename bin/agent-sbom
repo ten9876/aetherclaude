@@ -47,11 +47,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ac_host import HOST
+LINUX = sys.platform == 'linux'
 VERSION = "1.0.0"
 
-DEFAULT_OUT = Path("/Users/aetherclaude/logs/agent-sbom.cdx.json")
+DEFAULT_OUT = Path(HOST["AC_LOGS"]) / "agent-sbom.cdx.json"
 LAUNCH_DAEMONS_DIR = Path("/Library/LaunchDaemons")
-AETHERCLAUDE_BIN = Path("/Users/Shared/aetherclaude/bin")
+AETHERCLAUDE_BIN = Path(HOST["AC_ROOT"]) / "bin"
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -85,7 +88,7 @@ def collect_network() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     # cloudflared (brew formula)
-    cf_ver = _run(["/opt/homebrew/bin/cloudflared", "--version"])
+    cf_ver = _run(["/usr/bin/cloudflared" if LINUX else "/opt/homebrew/bin/cloudflared", "--version"])
     cf_short = cf_ver.split(" version ")[-1].split()[0] if cf_ver else ""
     out.append({
         "bom-ref": _ref("cloudflared"),
@@ -93,16 +96,16 @@ def collect_network() -> list[dict[str, Any]]:
         "name": "cloudflared",
         "version": cf_short or "unknown",
         "description": "Cloudflare tunnel daemon — exposes dashboard.aethersdr.com / tui.aethersdr.com / ssh.aethersdr.com",
-        "purl": "pkg:brew/cloudflared" + (f"@{cf_short}" if cf_short else ""),
+        "purl": ("pkg:alpm/arch/cloudflared" if LINUX else "pkg:brew/cloudflared") + (f"@{cf_short}" if cf_short else ""),
         "properties": _props(
             ("layer", "1-network"),
             ("role", "tunnel-egress"),
-            ("managed-by", "launchd:com.aetherclaude.cloudflared"),
+            ("managed-by", "systemd:cloudflared.service" if LINUX else "launchd:com.aetherclaude.cloudflared"),
         ),
     })
 
     # pf firewall anchor (configuration component, not a binary)
-    pf_anchor = Path("/etc/pf.anchors/com.aetherclaude")
+    pf_anchor = Path("/etc/nftables.d/aetherclaude.nft" if LINUX else "/etc/pf.anchors/com.aetherclaude")
     pf_lines = 0
     if pf_anchor.exists():
         try:
@@ -112,9 +115,9 @@ def collect_network() -> list[dict[str, Any]]:
     out.append({
         "bom-ref": _ref("pf-anchor"),
         "type": "data",
-        "name": "pf anchor (com.aetherclaude)",
+        "name": "nftables (aetherclaude)" if LINUX else "pf anchor (com.aetherclaude)",
         "version": f"{pf_lines}-rules" if pf_lines else "unknown",
-        "description": "macOS packet filter anchor — UID-965 egress allowlist (GitHub, Anthropic, OSV.dev, etc.)",
+        "description": "Host packet filter — UID-965 egress allowlist (GitHub, Anthropic, OSV.dev, etc.)",
         "properties": _props(
             ("layer", "1-network"),
             ("role", "firewall"),
@@ -127,7 +130,7 @@ def collect_network() -> list[dict[str, Any]]:
 # ── Layer 2: HTTP proxy ────────────────────────────────────────────────────────
 def collect_proxy() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    tp_ver = _run(["/opt/homebrew/bin/tinyproxy", "-v"])
+    tp_ver = _run(["/usr/bin/tinyproxy" if LINUX else "/opt/homebrew/bin/tinyproxy", "-v"])
     tp_short = ""
     m = re.search(r"tinyproxy\s+([0-9.]+)", tp_ver)
     if m:
@@ -138,16 +141,16 @@ def collect_proxy() -> list[dict[str, Any]]:
         "name": "tinyproxy",
         "version": tp_short or "unknown",
         "description": "HTTP CONNECT proxy with domain allowlist (FilterDefaultDeny). Timeout=1800s for long Anthropic SSE.",
-        "purl": "pkg:brew/tinyproxy" + (f"@{tp_short}" if tp_short else ""),
+        "purl": ("pkg:alpm/arch/tinyproxy" if LINUX else "pkg:brew/tinyproxy") + (f"@{tp_short}" if tp_short else ""),
         "properties": _props(
             ("layer", "2-proxy"),
             ("role", "domain-filter"),
-            ("managed-by", "launchd:com.aetherclaude.tinyproxy"),
+            ("managed-by", "systemd:tinyproxy.service" if LINUX else "launchd:com.aetherclaude.tinyproxy"),
         ),
     })
 
     # The allowlist file is a data component
-    allowlist = Path("/opt/homebrew/etc/tinyproxy/allowlist")
+    allowlist = Path(HOST["TOOL_ETC"]) / "tinyproxy/allowlist"
     n_domains = 0
     if allowlist.exists():
         try:
@@ -173,6 +176,12 @@ def collect_proxy() -> list[dict[str, Any]]:
 # ── Layer 3: process audit ─────────────────────────────────────────────────────
 def collect_process_audit() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    if LINUX:
+        version = _run(["/usr/local/bin/tetra", "version"]).removeprefix("CLI version: ")
+        return [{"bom-ref": _ref("tetragon"), "type": "application", "name": "tetragon",
+                 "version": version or "unknown",
+                 "properties": _props(("layer", "3-process-audit"), ("role", "ebpf"),
+                                      ("managed-by", "systemd:tetragon.service"))}]
     # macOS eslogger ships with the OS; capture sw_vers to record the OS version
     sw_ver = _run(["/usr/bin/sw_vers", "-productVersion"])
     out.append({
@@ -194,6 +203,19 @@ def collect_process_audit() -> list[dict[str, Any]]:
 def collect_launchd_services() -> list[dict[str, Any]]:
     """Each com.aetherclaude.* plist is a sandboxed service component."""
     out: list[dict[str, Any]] = []
+    if LINUX:
+        units = sorted(Path('/etc/systemd/system').glob('ac-*.service'))
+        for unit in units:
+            name = unit.name
+            query = name.replace('@.', '@example.')
+            raw = _run(['/usr/bin/systemctl', 'show', query, '--property=User,ActiveState,UnitFileState'])
+            fields = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+            out.append({"bom-ref": _ref("systemd-" + name), "type": "application", "name": name,
+                        "properties": _props(("layer", "4-services"), ("role", "systemd-managed"),
+                                             ("user", fields.get("User") or "root"),
+                                             ("state", fields.get("ActiveState", "unknown")),
+                                             ("enabled", fields.get("UnitFileState", "unknown")))})
+        return out
     if not LAUNCH_DAEMONS_DIR.exists():
         return out
     for plist_path in sorted(LAUNCH_DAEMONS_DIR.glob("com.aetherclaude.*.plist")):
@@ -234,7 +256,7 @@ def collect_launchd_services() -> list[dict[str, Any]]:
 # ── Layer 5: LLM / Claude Code ─────────────────────────────────────────────────
 def collect_llm() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    claude_ver = _run(["/opt/homebrew/bin/claude", "--version"])
+    claude_ver = _run([HOST["TOOL_CLAUDE"], "--version"])
     claude_short = ""
     m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", claude_ver)
     if m:
@@ -254,7 +276,7 @@ def collect_llm() -> list[dict[str, Any]]:
     })
 
     # Anthropic OAuth — record presence + scopes (no token value)
-    creds = Path("/Users/aetherclaude/.claude/.credentials.json")
+    creds = Path(HOST["AC_HOME"]) / ".claude/.credentials.json"
     scopes = ""
     if creds.exists():
         try:
@@ -283,7 +305,7 @@ def collect_ai_defense() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     # DefenseClaw gateway — primary AI Defense binary on the Mini
-    dc_path = "/Users/aetherclaude/.local/bin/defenseclaw-gateway"
+    dc_path = HOST["AC_HOME"] + ("/.connector-state" if LINUX else "") + "/.local/bin/defenseclaw-gateway"
     dc_ver = _run([dc_path, "--version"])
     dc_short = ""
     m = re.search(r"version\s+([0-9.]+)", dc_ver)
@@ -335,7 +357,7 @@ def collect_ai_defense() -> list[dict[str, Any]]:
             ("layer", "6-ai-defense"),
             ("role", "scanner"),
             ("target", "AetherSDR Qt6 codebase"),
-            ("managed-by", "launchd:com.aetherclaude.cpp-aibom"),
+            ("managed-by", "systemd:ac-cpp-aibom.service" if LINUX else "launchd:com.aetherclaude.cpp-aibom"),
         ),
     })
 
@@ -349,7 +371,7 @@ def collect_ai_defense() -> list[dict[str, Any]]:
         "properties": _props(
             ("layer", "6-ai-defense"),
             ("role", "sbom-generator"),
-            ("managed-by", "launchd:com.aetherclaude.agent-sbom"),
+            ("managed-by", "systemd:ac-agent-sbom.service" if LINUX else "launchd:com.aetherclaude.agent-sbom"),
         ),
     })
 

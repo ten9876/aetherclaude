@@ -43,9 +43,12 @@ from typing import Any
 # Config
 # --------------------------------------------------------------------------
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
 DEFAULT_DB = os.environ.get(
     'CODEGRAPH_DB',
-    '/Users/Shared/aetherclaude/data/codegraph.db',
+    f'{HOST["AC_GRAPH"]}/codegraph.db',
 )
 
 # Risk threshold: callers/callees with betweenness above this are flagged
@@ -438,11 +441,11 @@ def tool_staleness(conn) -> dict:
     import subprocess
     meta = dict(conn.execute('SELECT key, value FROM metadata').fetchall())
     recorded = (meta.get('src_head_sha') or '').strip()
-    src_path = meta.get('src_root', '/Users/aetherclaude/workspace/AetherSDR')
+    src_path = meta.get('src_root', HOST['AC_WORKSPACE'])
     # The src_root in metadata may be the in-container path (/src);
     # remap to the host path the dashboard / agent sees.
     if src_path == '/src' or src_path == '/src/src':
-        src_path = '/Users/aetherclaude/workspace/AetherSDR'
+        src_path = HOST['AC_WORKSPACE']
     elif src_path.endswith('/src'):
         src_path = src_path[:-4]
     current = ''

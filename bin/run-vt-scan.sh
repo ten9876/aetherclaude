@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Daily VirusTotal scan of the AetherClaude agent binaries.
 #
 # Hashes every file under SCAN_PATH and looks each hash up against
@@ -11,18 +11,19 @@
 
 set -euo pipefail
 
-export PATH="/Users/aetherclaude/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export HOME="/Users/aetherclaude"
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
+export PATH="$AC_BIN:${TOOL_BASH%/*}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export HOME="$AC_HOME"
 
-source /Users/aetherclaude/.env
+source "$AC_HOME/.env"
 export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:8888}"
 export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:8888}"
 # Disable the 10-file default cap so all binaries get checked. ~20 files
 # per run × 1 daily run = 20 lookups/day — well under VT's 500/day free tier.
 export MCP_SCANNER_VT_MAX_FILES=0
 
-SCAN_PATH="/Users/Shared/aetherclaude/bin"
-LOGDIR="/Users/aetherclaude/logs"
+SCAN_PATH="$AC_ROOT/bin"
+LOGDIR="$AC_LOGS"
 OUT="$LOGDIR/vt-scan-latest.json"
 ERR="$LOGDIR/vt-scan-stderr.log"
 
@@ -31,7 +32,7 @@ mkdir -p "$LOGDIR"
 # vt-scan.py calls the VirusTotal analyzer directly (the mcp-scanner CLI
 # subcommand crashes in 4.7.0-4.8.4, upstream #251). stderr captures the scanner's progress logs +
 # any per-file warnings (rate-limit timeouts, API errors, etc.).
-/Users/aetherclaude/bin/vt-scan.py "$SCAN_PATH" > "$OUT" 2> "$ERR" || true
+"$AC_SCANNER_VENV/bin/python" "$AC_BIN/vt-scan.py" "$SCAN_PATH" > "$OUT" 2> "$ERR" || true
 
 ts=$(date "+%Y-%m-%dT%H:%M:%S")
 

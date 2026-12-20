@@ -1,0 +1,33 @@
+[Unit]
+Description=DefenseClaw for AetherClaude
+Requires=ac-firewall.service tinyproxy.service
+After=ac-firewall.service tinyproxy.service network.target
+RequiresMountsFor=/home/aetherclaude
+
+[Service]
+User=aetherclaude
+Group=aetherclaude
+WorkingDirectory=/home/aetherclaude
+Environment=HOME=/home/aetherclaude/.connector-state
+Environment=PATH=/home/aetherclaude/.connector-state/.local/bin:/home/aetherclaude/.local/bin:/usr/local/bin:/usr/bin
+Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/aetherclaude/.connector-state/.local/bin/defenseclaw-gateway start
+ExecStop=/home/aetherclaude/.connector-state/.local/bin/defenseclaw-gateway stop
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=10
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/aetherclaude/.connector-state
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

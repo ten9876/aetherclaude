@@ -1,0 +1,16 @@
+[Unit]
+Description=Rotate DefenseClaw and dashboard credentials
+ConditionPathExists=/etc/aetherclaude/production-enabled
+After=ac-dc-gateway.service ac-dashboard.service
+
+[Service]
+Type=oneshot
+User=aetherclaude
+Group=aetherclaude
+ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/run-defenseclaw-rotate.sh
+ExecStartPost=+/usr/bin/systemctl --no-block restart ac-dc-gateway.service ac-dashboard.service
+UMask=0077
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/aetherclaude /srv/aetherclaude/logs

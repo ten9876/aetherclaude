@@ -71,7 +71,7 @@ def boom(job):
     raise OSError('launchctl missing')
 td._launchd_job = boom
 reason, info = td._eslogger_problem(5, [])
-check('launchctl error', reason is None and info == {}, (reason, info))
+check('launchctl error', reason == "service status unavailable" and info == {}, (reason, info))
 
 if _FAILED:
     for f in _FAILED:

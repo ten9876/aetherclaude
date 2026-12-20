@@ -77,7 +77,7 @@ for name, defs in (('run-agent', RUN_AGENT), ('batch-triage', BATCH)):
 
 with tempfile.TemporaryDirectory() as d:
     os.makedirs(os.path.join(d, 'Users/aetherclaude/skills'))
-    goal_defs = RUN_AGENT.replace('/Users/aetherclaude/skills', d + '/Users/aetherclaude/skills')
+    goal_defs = RUN_AGENT.replace('$AC_HOME/skills', d + '/Users/aetherclaude/skills')
     with open(os.path.join(d, 'Users/aetherclaude/skills/demo.md'), 'w') as fh:
         fh.write('---\ngoal: comment posted on #${PR_NUMBER}\n---\nReview ${PR_NUMBER}: ${PR_TITLE}\n')
     extra = ('load_skill() { awk \'/^---$/{c++; next} c >= 2\' "%s/Users/aetherclaude/skills/$1.md"; }'

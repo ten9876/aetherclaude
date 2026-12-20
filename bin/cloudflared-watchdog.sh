@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Watchdog for com.aetherclaude.cloudflared.
 #
 # Invoked every 5 minutes by com.aetherclaude.cloudflared-watchdog. Probes
@@ -23,6 +23,10 @@ URL="https://dashboard.aethersdr.com/"
 LABEL="system/com.aetherclaude.cloudflared"
 PLIST="/Library/LaunchDaemons/com.aetherclaude.cloudflared.plist"
 STATE_DIR="/Users/aetherclaude/logs"
+if [[ $OSTYPE == linux* ]]; then
+    STATE_DIR=/var/lib/ac-cf-watchdog
+    LABEL=cloudflared.service
+fi
 STATE_FILE="${STATE_DIR}/.cloudflared-watchdog-consecutive-530"
 LOG_FILE="${STATE_DIR}/cloudflared-watchdog.log"
 
@@ -34,7 +38,7 @@ log() { printf '%s %s\n' "$(ts)" "$*" >> "$LOG_FILE"; }
 # `|| echo 000` handles curl exit≠0 (DNS/network failure) — treat those
 # the same as a 530 for gating purposes, since both mean "public URL is
 # not returning OK."
-code=$(curl -sS -o /dev/null -m 15 -w '%{http_code}' "$URL" 2>/dev/null || echo "000")
+code=$(curl -sS -o /dev/null -m 15 -w '%{http_code}' "$URL" 2>/dev/null) || code=000
 
 prev=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
 
@@ -49,7 +53,9 @@ case "$code" in
             # kickstart fails and the tunnel stays down — the exact failure we
             # hit 2026-07-22. So bootstrap when the job is absent, kickstart
             # when it's loaded. Belt-and-suspenders with KeepAlive.
-            if launchctl print "$LABEL" >/dev/null 2>&1; then
+            if [[ $OSTYPE == linux* ]]; then
+                /usr/local/lib/aetherclaude/svc restart cloudflared
+            elif launchctl print "$LABEL" >/dev/null 2>&1; then
                 log "kickstarting ${LABEL}"
                 launchctl kickstart -k "$LABEL"
             else

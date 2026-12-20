@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Weekly rotation of DEFENSECLAW_GATEWAY_TOKEN (and the dashboard webhook
 # bearer that DefenseClaw uses to authenticate to /defenseclaw-webhook).
 #
@@ -14,12 +14,30 @@
 
 set -euo pipefail
 
-export PATH="/Users/aetherclaude/bin:/Users/aetherclaude/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"
-export HOME="/Users/aetherclaude"
-
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
+export PATH="$AC_BIN:$AC_HOME/.local/bin:${TOOL_BASH%/*}:/usr/bin:/bin"
+export HOME="$AC_HOME"
+umask 077
+if [[ ${1:-} == --dry-run ]]; then
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    mkdir "$tmpdir/.defenseclaw"
+    printf 'PRESERVE=1\nDEFENSECLAW_DASHBOARD_BEARER=old\n' > "$tmpdir/.env"
+    cp "$tmpdir/.env" "$tmpdir/.defenseclaw/.env"
+    HOME=$tmpdir
+elif [[ $# != 0 ]]; then
+    exit 2
+elif [[ $OSTYPE == linux* && ${INVOCATION_ID:-} == "" ]]; then
+    echo 'Use ac-dc-rotate.service to refresh both services' >&2
+    exit 2
+fi
 ENV_FILE="$HOME/.defenseclaw/.env"
 DASH_ENV_FILE="$HOME/.env"
-LOG="$HOME/logs/orchestrator.log"
+LOG="$AC_LOGS/orchestrator.log"
+if [[ ${1:-} == --dry-run ]]; then LOG=$tmpdir/test.log; fi
+for f in "$ENV_FILE" "$DASH_ENV_FILE"; do
+    [[ -f $f && -r $f && ! -L $f && -w ${f%/*} ]] || { echo "Cannot safely rotate $f" >&2; exit 1; }
+done
 
 mkdir -p "$(dirname "$LOG")"
 ts() { date "+%Y-%m-%dT%H:%M:%S"; }
@@ -30,28 +48,32 @@ NEW_GATEWAY_TOKEN=$(openssl rand -hex 32)
 NEW_DASH_BEARER=$(openssl rand -hex 16)
 
 # 2. Update DefenseClaw's .env (gateway token + matching webhook bearer)
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
-{
-    grep -vE '^DEFENSECLAW_GATEWAY_TOKEN=|^DEFENSECLAW_DASHBOARD_BEARER=' "$ENV_FILE" 2>/dev/null || true
-    echo "DEFENSECLAW_GATEWAY_TOKEN=$NEW_GATEWAY_TOKEN"
-    echo "DEFENSECLAW_DASHBOARD_BEARER=$NEW_DASH_BEARER"
-} > "$tmp"
-chmod 600 "$tmp"
-mv "$tmp" "$ENV_FILE"
-trap - EXIT
-
-# 3. Update the dashboard's .env so /defenseclaw-webhook validates against
-#    the new bearer too (otherwise auth fails until next dashboard reload).
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
-{
-    grep -vE '^DEFENSECLAW_DASHBOARD_BEARER=' "$DASH_ENV_FILE" 2>/dev/null || true
-    echo "DEFENSECLAW_DASHBOARD_BEARER=$NEW_DASH_BEARER"
-} > "$tmp"
-chmod 600 "$tmp"
-mv "$tmp" "$DASH_ENV_FILE"
-trap - EXIT
+stage_file() (
+    local path=$1 tmp
+    tmp=$(mktemp "${path}.new.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    awk '!/^DEFENSECLAW_DASHBOARD_BEARER=/ && !(gateway && /^DEFENSECLAW_GATEWAY_TOKEN=/)' \
+        gateway="$2" "$path" > "$tmp"
+    if [[ $2 == 1 ]]; then printf 'DEFENSECLAW_GATEWAY_TOKEN=%s\n' "$NEW_GATEWAY_TOKEN" >> "$tmp"; fi
+    printf 'DEFENSECLAW_DASHBOARD_BEARER=%s\n' "$NEW_DASH_BEARER" >> "$tmp"
+    mv "$tmp" "$path"
+)
+stage_file "$ENV_FILE" 1
+stage_file "$DASH_ENV_FILE" 0
+if [[ ${1:-} == --dry-run ]]; then
+    for f in "$ENV_FILE" "$DASH_ENV_FILE"; do
+        grep -qx PRESERVE=1 "$f"
+        [[ $(grep '^DEFENSECLAW_DASHBOARD_BEARER=' "$f") == "DEFENSECLAW_DASHBOARD_BEARER=$NEW_DASH_BEARER" ]]
+    done
+    grep -qE '^DEFENSECLAW_GATEWAY_TOKEN=[0-9a-f]{64}$' "$ENV_FILE"
+    echo 'Synthetic rotation passed. Live files and services unchanged.'
+    exit 0
+fi
+if [[ $OSTYPE == linux* ]]; then
+    # systemd runs the two fixed restarts as ExecStartPost.
+    log "Token Rotated: gateway and dashboard credentials updated"
+    exit 0
+fi
 
 # 4. Restart gateway via launchd so the new token takes effect.
 # launchd runs the gateway in the foreground under com.aetherclaude.dc-gateway

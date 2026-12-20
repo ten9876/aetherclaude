@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const HOME = process.env.HOME || '/Users/aetherclaude';
+const HOME = require('os').homedir();
 const UPSTREAM_REPO = 'aethersdr/AetherSDR';
 // No fork — push and PR are on the same upstream repo
 
@@ -96,7 +96,7 @@ async function main() {
     // Attach the public cost-band footer and log a precise audit row.
     // Best-effort — never block PR creation on cost-tracking failure.
     try {
-        prBody = execFileSync('/Users/aetherclaude/bin/bot-cost.py', [
+        prBody = execFileSync(`${HOME}/bin/bot-cost.py`, [
             'wrap',
             '--kind', 'pr_description',
             '--target', `pr:issue-${issueNumber}`,
@@ -106,65 +106,49 @@ async function main() {
 
     const env = loadEnv();
     const jwt = makeJWT(env);
-    const installs = await apiCall('GET', '/app/installations', null, jwt, true);
-    const perms = {permissions: {contents: 'write', pull_requests: 'write', issues: 'write', metadata: 'read'}};
+    const inst = await apiCall('GET', `/repos/${UPSTREAM_REPO}/installation`, null, jwt, true);
+    const perms = {repositories: [UPSTREAM_REPO.split('/')[1]], permissions: {contents: 'write', pull_requests: 'write', issues: 'write', metadata: 'read'}};
 
-    // Try each installation until one succeeds
-    const installOrder = [
-        installs.find(i => i.account.login === 'aethersdr'),
-        installs.find(i => i.account.login === 'AetherClaude')
-    ].filter(Boolean);
+    const tok = await apiCall('POST', `/app/installations/${inst.id}/access_tokens`, perms, jwt, true);
+    const pr = await apiCall('POST', `/repos/${UPSTREAM_REPO}/pulls`, {
+        title: title,
+        body: prBody,
+        head: branch,
+        base: 'main',
+        draft: false
+    }, tok.token, false);
 
-    let lastError = '';
-    for (const inst of installOrder) {
-        try {
-            const tok = await apiCall('POST', `/app/installations/${inst.id}/access_tokens`, perms, jwt, true);
-            const pr = await apiCall('POST', `/repos/${UPSTREAM_REPO}/pulls`, {
-                title: title,
-                body: prBody,
-                head: branch,
-                base: 'main',
-                draft: false
-            }, tok.token, false);
-
-            // Enable GitHub's native auto-merge so the PR squash-merges itself
-            // once it leaves draft, gets approved, and CI passes. Best-effort —
-            // if the repo doesn't permit auto-merge or required checks aren't
-            // configured, log and continue (PR creation still succeeded).
-            const autoMergeMutation =
-                'mutation($id: ID!) { ' +
-                '  enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { ' +
-                '    pullRequest { autoMergeRequest { enabledAt } } ' +
-                '  } ' +
-                '}';
-            let autoMergeStatus = 'enabled';
-            try {
-                const gql = await apiCall('POST', '/graphql',
-                    {query: autoMergeMutation, variables: {id: pr.node_id}},
-                    tok.token, false);
-                if (gql.errors && gql.errors.length) {
-                    autoMergeStatus = 'failed: ' + gql.errors.map(e => e.message).join('; ');
-                }
-            } catch(e) {
-                autoMergeStatus = 'failed: ' + e.message;
-            }
-
-            try {
-                execFileSync('/Users/aetherclaude/bin/bot-cost.py', [
-                    'backfill-url',
-                    '--target', `pr:issue-${issueNumber}`,
-                    '--url',    pr.html_url,
-                ], { stdio: 'ignore' });
-            } catch(e) { /* audit-only; non-fatal */ }
-
-            console.log(JSON.stringify({number: pr.number, url: pr.html_url, autoMerge: autoMergeStatus}));
-            return;
-        } catch(e) {
-            lastError = e.message;
+    // Enable GitHub's native auto-merge so the PR squash-merges itself
+    // once it leaves draft, gets approved, and CI passes. Best-effort —
+    // if the repo doesn't permit auto-merge or required checks aren't
+    // configured, log and continue (PR creation still succeeded).
+    const autoMergeMutation =
+        'mutation($id: ID!) { ' +
+        '  enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { ' +
+        '    pullRequest { autoMergeRequest { enabledAt } } ' +
+        '  } ' +
+        '}';
+    let autoMergeStatus = 'enabled';
+    try {
+        const gql = await apiCall('POST', '/graphql',
+            {query: autoMergeMutation, variables: {id: pr.node_id}},
+            tok.token, false);
+        if (gql.errors && gql.errors.length) {
+            autoMergeStatus = 'failed: ' + gql.errors.map(e => e.message).join('; ');
         }
+    } catch(e) {
+        autoMergeStatus = 'failed: ' + e.message;
     }
-    console.log(JSON.stringify({error: lastError}));
-    process.exit(1);
+
+    try {
+        execFileSync(`${HOME}/bin/bot-cost.py`, [
+            'backfill-url',
+            '--target', `pr:issue-${issueNumber}`,
+            '--url',    pr.html_url,
+        ], { stdio: 'ignore' });
+    } catch(e) { /* audit-only; non-fatal */ }
+
+    console.log(JSON.stringify({number: pr.number, url: pr.html_url, autoMerge: autoMergeStatus}));
 }
 
 main().catch(e => {

@@ -35,10 +35,10 @@ def lock_functions(lock_dir):
 
 
 def sweep(worktree_root):
-    block = re.search(r'^for _wt in /tmp/aetherclaude/issue-\*; do\n.*?^done$', SCRIPT, re.M | re.S)
+    block = re.search(r'^for _wt in "\$AC_WORKTREES"/issue-\*; do\n.*?^done$', SCRIPT, re.M | re.S)
     if not block:
         raise AssertionError('Missing closing worktree sweep')
-    return block.group().replace('/tmp/aetherclaude/issue-*', f'{worktree_root}/issue-*')
+    return f'AC_WORKTREES="{worktree_root}"\n' + block.group()
 
 
 class ImplementLockTests(unittest.TestCase):

@@ -3,6 +3,9 @@
 Usage: echo TOKEN | gh-request.py METHOD ENDPOINT [BODY_FILE]"""
 import sys, io, json, urllib.request, os, datetime
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
 # Force UTF-8 on stdout/stderr to handle unicode in API responses
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
@@ -28,7 +31,7 @@ try:
     print(result)
     try:
         audit = json.dumps({"timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(), "operation": f"{method} {endpoint}", "args": [], "result": result[:200]})
-        with open("/Users/aetherclaude/logs/mcp-audit.log", "a") as f:
+        with open(os.path.join(HOST['AC_LOGS'], 'mcp-audit.log'), "a") as f:
             f.write(audit + "\n")
     except: pass
 except urllib.error.HTTPError as e:

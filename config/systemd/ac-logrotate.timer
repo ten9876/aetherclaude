@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule AetherClaude logrotate
+
+[Timer]
+OnCalendar=03:30
+Unit=ac-task@logrotate.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

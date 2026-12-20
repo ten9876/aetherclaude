@@ -63,12 +63,15 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
 GENERATE_URL = os.environ.get('ANTARES_GENERATE_URL', 'http://127.0.0.1:11434/api/generate')
 MODEL = os.environ.get('ANTARES_MODEL', 'antares-1b')
-CARTOGRAPHER = '/Users/aetherclaude/bin/codegraph-cartographer.py'
+CARTOGRAPHER = os.path.join(HOST['AC_BIN'], 'codegraph-cartographer.py')
 # Snapshots are hardlinked from the checkout, so they live on the same volume.
 SNAPSHOT_DIR = os.environ.get('ANTARES_SNAPSHOT_DIR',
-                              '/Users/aetherclaude/data/antares/snapshots')
+                              os.path.join(HOST['AC_DATA'], 'antares/snapshots'))
 SNAPSHOT_PREFIX = 'antares-snap-'
 SNAPSHOT_STALE_SECS = 2 * 3600
 
@@ -900,7 +903,7 @@ def cartographer_slice(cwe):
     if not cwe:
         return ''
     try:
-        out = subprocess.run(['/usr/bin/python3', CARTOGRAPHER, '--cwe', cwe],
+        out = subprocess.run([sys.executable, CARTOGRAPHER, '--cwe', cwe],
                              capture_output=True, text=True, timeout=20)
         return out.stdout or ''
     except Exception:

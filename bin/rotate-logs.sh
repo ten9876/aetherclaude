@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Rotate the AetherClaude service logs.
 #
 # Why this exists: several plists claimed rotation was handled by macOS's
@@ -31,10 +31,11 @@
 #   sudo /Users/Shared/aetherclaude/bin/rotate-logs.sh [--threshold MB] [--keep N] [--dry-run]
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
 
 LOG_DIRS=(
-    /Users/aetherclaude/logs
-    /Users/Shared/aetherclaude/logs
+    "$AC_LOGS"
+    "$AC_ROOT/logs"
     /var/log/aetherclaude-otelcol
 )
 
@@ -57,7 +58,7 @@ log() { echo "[$(date "+%Y-%m-%dT%H:%M:%S")] $*"; }
 
 # Never rotate our own output — we hold that fd ourselves and truncating it
 # mid-run would confuse the very record of what we did.
-SELF_LOG="/Users/Shared/aetherclaude/logs/logrotate.log"
+SELF_LOG="$AC_ROOT/logs/logrotate.log"
 
 reclaimed=0
 rotated=0
@@ -71,7 +72,7 @@ for dir in "${LOG_DIRS[@]}"; do
         [ -L "$f" ] && continue
         [ "$f" = "$SELF_LOG" ] && continue
 
-        size=$(stat -f %z "$f" 2>/dev/null || echo 0)
+        size=$(stat "${STAT_SIZE[@]}" "$f" 2>/dev/null || echo 0)
         [ "$size" -ge "$THRESHOLD_BYTES" ] || continue
 
         human=$(echo "$size" | awk '{printf "%.1fM", $1/1048576}')

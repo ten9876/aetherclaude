@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # Wraps `skill-scanner` to always activate the optional ATR + PromptGuard rule
 # packs on every scan invocation. The `core` pack is loaded implicitly by the
 # scanner; --rule-packs only takes the optional packs to add on top. Without
@@ -13,7 +13,8 @@
 
 set -euo pipefail
 
-SCANNER="/Users/aetherclaude/defenseclaw/.venv/bin/skill-scanner"
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh" || exit 1
+SCANNER="$AC_SCANNER_VENV/bin/skill-scanner"
 
 case "${1:-}" in
     scan|scan-all)

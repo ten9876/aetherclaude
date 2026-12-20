@@ -1,0 +1,23 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: aetherclaude-process
+spec:
+  kprobes:
+    - call: security_inode_rename
+      syscall: false
+      args:
+        - index: 1
+          type: dentry
+        - index: 3
+          type: dentry
+    - call: security_path_unlink
+      syscall: false
+      args:
+        - index: 1
+          type: dentry
+    - call: security_task_kill
+      syscall: false
+      args:
+        - index: 2
+          type: int

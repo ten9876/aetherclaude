@@ -1,0 +1,21 @@
+[Unit]
+Description=AetherClaude process event bridge
+Wants=tetragon.service ac-dashboard.service
+After=tetragon.service ac-dashboard.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aetherclaude/linux-bridge.py process
+EnvironmentFile=/etc/aetherclaude/ingest.env
+Restart=always
+RestartSec=3
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

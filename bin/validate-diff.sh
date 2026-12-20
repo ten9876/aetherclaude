@@ -1,12 +1,13 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # AetherClaude Validation Gate
 # Scans git diff for suspicious patterns and protected file modifications
 # Exit 0 = pass, Exit 1 = fail
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
 
 WORKSPACE="${1:-.}"
-LOGFILE="/Users/aetherclaude/logs/validation.log"
+LOGFILE="$AC_LOGS/validation.log"
 
 cd "$WORKSPACE"
 
@@ -45,7 +46,7 @@ fi
 log "Validating $(echo "$CHANGED_FILES" | wc -l) changed files"
 
 # Clear CodeGuard results from previous run
-echo "[]" > /Users/aetherclaude/logs/codeguard-latest.json 2>/dev/null || true
+echo "[]" > "$AC_LOGS/codeguard-latest.json" 2>/dev/null || true
 
 # --- Check 1: Protected files ---
 PROTECTED_PATTERNS=(
@@ -148,7 +149,7 @@ done
 #
 # Values never reach argv — `ps` is world-readable — so patterns are passed to
 # grep over a pipe via process substitution. Only the variable NAME is logged.
-ENV_FILE=/Users/aetherclaude/.env
+ENV_FILE=$AC_HOME/.env
 if [ -r "$ENV_FILE" ]; then
     ADDED_LINES=$(printf '%s' "$DIFF_CONTENT" | grep '^+' || true)
     if [ -n "$ADDED_LINES" ]; then
@@ -201,7 +202,7 @@ fi
 # as warnings and recorded, not blocking.
 CG_BLOCKING='.id // "" | startswith("CG-")'
 CG_HIGH='.severity == "HIGH" or .severity == "CRITICAL"'
-CODEGUARD_SCAN="${CODEGUARD_SCAN_BIN:-/Users/aetherclaude/bin/codeguard-scan.sh}"
+CODEGUARD_SCAN="${CODEGUARD_SCAN_BIN:-$AC_BIN/codeguard-scan.sh}"
 if [ -x "$CODEGUARD_SCAN" ]; then
     log "Running CodeGuard static analysis..."
     CG_RESULT=$("$CODEGUARD_SCAN" "$WORKSPACE" agent "${AETHER_ISSUE:-}" 2>/dev/null || echo '{"findings":[],"errors":[{"file":"","error":"codeguard-scan.sh failed"}]}')
@@ -263,7 +264,7 @@ fi
 # dependencies (OpenSSL, Qt6, etc.) are a baseline fact, not a regression
 # introduced by any specific PR diff. Inventory + CVE list are persisted
 # to events.db / aibom-latest.json for the dashboard's Ring 6 modal.
-CPP_AIBOM="/Users/aetherclaude/bin/cpp-aibom"
+CPP_AIBOM="$AC_BIN/cpp-aibom"
 if [ -x "$CPP_AIBOM" ]; then
     log "Running cpp-aibom AIBOM scan (informational, not a gate)..."
     AIBOM_TMP=$(mktemp -t aibom-pr.XXXXXX)

@@ -1,0 +1,1 @@
+{"cel_expression":["process_exec.process.uid == 965u", "process_exit.process.uid == 965u", "process_kprobe.process.uid == 965u", "process_tracepoint.process.uid == 965u"]}

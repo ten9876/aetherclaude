@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 # Prices: config/model-pricing.json, shared with the dashboard through
 # bin/model_pricing.py. Update prices there, not here.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
 import model_pricing  # noqa: E402
 
 PRICING = model_pricing.MODELS
@@ -110,8 +111,8 @@ def scrub_framework_tags(body):
 
 SESSION_GLOB = os.path.expanduser('~/.claude/projects/**/*.jsonl')
 SESSION_ROOT = os.path.expanduser('~/.claude/projects')
-DB_PATH      = os.environ.get('ACTIONS_DB',       '/Users/aetherclaude/data/issue-actions.db')
-OFFSET_FILE  = os.environ.get('BOT_COST_OFFSETS', '/Users/aetherclaude/data/.bot-cost-offsets.json')
+DB_PATH      = os.environ.get('ACTIONS_DB',       f'{HOST["AC_DATA"]}/issue-actions.db')
+OFFSET_FILE  = os.environ.get('BOT_COST_OFFSETS', f'{HOST["AC_DATA"]}/.bot-cost-offsets.json')
 
 
 def cost_for(model, counts):

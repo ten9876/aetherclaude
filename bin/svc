@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Normalize service inspection. Unknown jobs and missing backends fail closed.
+set -euo pipefail
+op=${1:?operation}
+job=${2:?service}
+case "$job" in
+    dashboard|dc-gateway|codegraph-refresh|proc-bridge|netlog) unit=ac-$job.service ;;
+    cloudflared|tinyproxy|ollama|tetragon) unit=$job.service ;;
+    *) exit 2 ;;
+esac
+case "$OSTYPE" in
+    linux*)
+        case "$op" in
+            restart|is-active) exec systemctl "$op" "$unit" ;;
+            runs) field=NRestarts ;;
+            state) field=ActiveState ;;
+            last-exit) field=ExecMainStatus ;;
+            *) exit 2 ;;
+        esac
+        [[ $(systemctl show "$unit" -p LoadState --value) == loaded ]] || exit 3
+        exec systemctl show "$unit" -p "$field" --value
+        ;;
+    darwin*)
+        [[ $job == proc-bridge ]] && job=eslogger
+        label="system/com.aetherclaude.$job"
+        if [[ $op == restart ]]; then exec /bin/launchctl kickstart -k "$label"; fi
+        info=$(/bin/launchctl print "$label")
+        case "$op" in
+            is-active) grep -Eq '^[[:space:]]*state = running$' <<<"$info"; exit ;;
+            runs|state) field=$op ;;
+            last-exit) field="last exit code" ;;
+            *) exit 2 ;;
+        esac
+        awk -F' = ' -v key="$field" '{sub(/^[[:space:]]+/, "", $1); if ($1 == key) {print $2; ok=1; exit}} END {exit !ok}' <<<"$info"
+        ;;
+    *) exit 2 ;;
+esac

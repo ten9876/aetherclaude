@@ -48,17 +48,20 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from ac_host import HOST
+
 # A run that named files: 'vulnerable' with a CWE, 'localized' without one.
 FLAGGED = ('vulnerable', 'localized')
 
-DEFAULT_DETECTOR = '/Users/aetherclaude/bin/antares-detector.py'
-DEFAULT_SOURCE = '/Users/aetherclaude/workspace/AetherSDR'
-DEFAULT_EVAL_REPO = '/Users/aetherclaude/data/antares/eval/repo'
+DEFAULT_DETECTOR = os.path.join(HOST['AC_BIN'], 'antares-detector.py')
+DEFAULT_SOURCE = HOST['AC_WORKSPACE']
+DEFAULT_EVAL_REPO = os.path.join(HOST['AC_DATA'], 'antares/eval/repo')
 CONTEXT_BYTES = 3500          # what run_antares_detector passes (head -c 3500)
 ARMS = ('cwe', 'cwe+ctx', 'ctx')
 PR_ARMS = ('pr', 'pr+seed', 'pr+cwe', 'pr+seed+cwe', 'pr+card', 'pr+sweep')
-DEFAULT_PR_RUNNER = '/Users/aetherclaude/bin/antares-pr.py'
-DEFAULT_CARTOGRAPHER = '/Users/aetherclaude/bin/codegraph-cartographer.py'
+DEFAULT_PR_RUNNER = os.path.join(HOST['AC_BIN'], 'antares-pr.py')
+DEFAULT_CARTOGRAPHER = os.path.join(HOST['AC_BIN'], 'codegraph-cartographer.py')
 
 
 def score(candidates, truth):
@@ -96,7 +99,6 @@ def git(repo, *args):
 def introducing_commit(repo, entry):
     """The commit that last wrote most of the base-side lines the fix
     changed in its ground-truth files ('' when blame finds none)."""
-    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     import codegraph_pr as cp
     diff = git(repo, 'diff', '-U0', entry['base'], entry['fix_commit'], '--', *entry['ground_truth'])
     counts = {}
@@ -124,7 +126,7 @@ def pr_inputs(repo, entry, cartographer, workdir):
     for suffix, extra in (('seed', []), ('seed-cwe', ['--cwe', entry['cwe']] if entry.get('cwe') else [])):
         path = os.path.join(workdir, f'{entry["id"]}.{suffix}.md')
         with open(path, 'w') as fh:
-            fh.write(subprocess.run(['/usr/bin/python3', cartographer, '--pr-candidates', diff_path] + extra,
+            fh.write(subprocess.run([sys.executable, cartographer, '--pr-candidates', diff_path] + extra,
                                     capture_output=True, text=True, timeout=120).stdout)
         overlays.append(path)
     return sha, files, overlays[0], overlays[1], diff_path
@@ -155,19 +157,19 @@ def run_detector(detector, repo, entry, arm, max_commands, pr=None, cartographer
                  runner=None):
     if arm == 'pr+sweep':
         out = os.path.join(os.path.dirname(pr['diff']), f'{entry["id"]}.sweep.json')
-        proc = subprocess.run(['/usr/bin/python3', runner, '--repo', repo, '--diff', pr['diff'],
+        proc = subprocess.run([sys.executable, runner, '--repo', repo, '--diff', pr['diff'],
                                '--pr', f'eval-{entry["id"]}', '--out', out],
                               capture_output=True, text=True, timeout=7200)
         try:
             return json.loads(proc.stdout)
         except ValueError:
             return {'verdict': 'error', 'error': (proc.stderr or proc.stdout)[-400:], 'candidates': []}
-    argv = ['/usr/bin/python3', detector, '--repo', repo, '--issue', f'eval-{entry["id"]}',
+    argv = [sys.executable, detector, '--repo', repo, '--issue', f'eval-{entry["id"]}',
             '--max-commands', str(max_commands)]
     if arm == 'pr+card':
         scope = os.path.join(os.path.dirname(pr['diff']), f'{entry["id"]}.scope.txt')
         with open(scope, 'w') as fh:
-            fh.write(subprocess.run(['/usr/bin/python3', cartographer, '--pr-scope', pr['diff'],
+            fh.write(subprocess.run([sys.executable, cartographer, '--pr-scope', pr['diff'],
                                      '--repo', repo], capture_output=True, text=True,
                                     timeout=300).stdout)
         argv += ['--prompt', 'card', '--cwe', entry['cwe'], '--scope-file', scope]

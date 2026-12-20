@@ -1,0 +1,15 @@
+[Unit]
+Description=Check production tunnel reachability
+ConditionPathExists=/etc/aetherclaude/production-enabled
+ConditionPathExists=/etc/aetherclaude/production-tunnel
+
+[Service]
+Type=oneshot
+StateDirectory=ac-cf-watchdog
+ExecStart=/usr/bin/bash /usr/local/lib/aetherclaude/cloudflared-watchdog.sh
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=

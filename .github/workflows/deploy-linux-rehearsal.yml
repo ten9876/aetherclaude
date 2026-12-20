@@ -41,6 +41,12 @@ jobs:
           node --check bin/github-mcp-server.js
           python3 -B tests/test_webhook_intake.py
           python3 -B tests/test_trace_correlation.py
+          python3 -B tests/test_host_portability.py
+          python3 -B tests/test_linux_services.py
+          python3 -B tests/test_mcp_config_otel.py
+          python3 -B tests/test_git_credential.py
+          python3 -B tests/test_supply_chain.py
+          python3 -B tests/test_cpp_aibom.py
           printf '%s\n' "$GITHUB_SHA" > REVISION
           ln -s "$staging" "$root/next-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mv -Tf "$root/next-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$root/current"

@@ -1,0 +1,11 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: aetherclaude-fork
+spec:
+  tracepoints:
+    - subsystem: sched
+      event: sched_process_fork
+      args:
+        - index: 7
+          type: int

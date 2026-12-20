@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # One-off: triage every open AetherSDR issue that has no state-tracking label.
 #
 # Idempotent + resumable: when re-run, skips any issue that now has a
@@ -20,19 +20,20 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-source /Users/aetherclaude/.env
-HOME=/Users/aetherclaude
-# Match launchd's PATH so python3 resolves to homebrew (which has cryptography)
-# rather than system /usr/bin/python3 — github-app-token.sh signs JWTs.
-PATH=/Users/aetherclaude/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-export HOME PATH
+source "$(dirname "${BASH_SOURCE[0]}")/ac-host.sh"
+if (( BASH_VERSINFO[0] < 4 )); then
+    exec "$TOOL_BASH" "$0" "$@"
+fi
+export HOME="$AC_HOME"
+export PATH="$AC_BIN:${TOOL_BASH%/*}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+source "$AC_HOME/.env"
 
 REPO=aethersdr/AetherSDR
-WORKSPACE=/Users/aetherclaude/workspace/AetherSDR
-LOGDIR=/Users/aetherclaude/logs/batch-triage
+WORKSPACE=$AC_WORKSPACE
+LOGDIR=$AC_LOGS/batch-triage
 mkdir -p "$LOGDIR"
-ACTIONS_DB=/Users/aetherclaude/data/issue-actions.db
-SKILLS_DIR=/Users/aetherclaude/skills
+ACTIONS_DB=$AC_DATA/issue-actions.db
+SKILLS_DIR=$AC_HOME/skills
 CLAUDE_TIMEOUT=600
 CLAUDE_MIN_TOKEN_SECS=600
 
@@ -46,18 +47,18 @@ log() { echo "[$(date "+%H:%M:%S")] $*"; }
 
 #  ─── Helpers (mirrors of the ones in run-agent.sh, kept local here) ────────
 
-get_app_token() { /Users/aetherclaude/bin/github-app-token.sh 2>/dev/null; }
+get_app_token() { "$AC_BIN/github-app-token.sh" 2>/dev/null; }
 
 github_api() {
     local method="$1" endpoint="$2" token="$3"
-    echo "$token" | python3 /Users/aetherclaude/bin/gh-request.py "$method" "$endpoint"
+    echo "$token" | python3 "$AC_BIN/gh-request.py" "$method" "$endpoint"
 }
 
 github_api_body() {
     local method="$1" endpoint="$2" token="$3" body="$4"
     local tmpfile; tmpfile=$(mktemp)
     printf "%s" "$body" > "$tmpfile"
-    echo "$token" | python3 /Users/aetherclaude/bin/gh-request.py "$method" "$endpoint" "$tmpfile"
+    echo "$token" | python3 "$AC_BIN/gh-request.py" "$method" "$endpoint" "$tmpfile"
     rm -f "$tmpfile"
 }
 
@@ -145,8 +146,8 @@ run_claude() {
             --strict-mcp-config \
             --permission-mode bypassPermissions \
             --allowedTools "Read,Glob,Grep,Bash(ls *),Bash(head *),Bash(tail *),mcp__aetherclaude-github__*" \
-            --disallowedTools "Bash(sudo *),Bash(curl *),Bash(wget *),Bash(rm -rf *),Bash(ssh *),Bash(scp *),Bash(nc *),Bash(ncat *),Bash(dd *),Bash(mount *),Bash(chmod *),Bash(chown *),Bash(chsh *),Bash(passwd *),Bash(brew *),Bash(npm *),Bash(pip *),Bash(nft *),Bash(systemctl *),Bash(git push *),Bash(git commit *),Bash(cat /Users/aetherclaude/.env),Bash(cat /Users/aetherclaude/.git-credentials),Bash(cat /Users/aetherclaude/.github-app-key.pem),Bash(echo \$*),Bash(env),Bash(printenv),Bash(set),WebFetch,WebSearch" \
-            --mcp-config /Users/aetherclaude/.claude/mcp-servers.json \
+            --disallowedTools "Bash(sudo *),Bash(curl *),Bash(wget *),Bash(rm -rf *),Bash(ssh *),Bash(scp *),Bash(nc *),Bash(ncat *),Bash(dd *),Bash(mount *),Bash(chmod *),Bash(chown *),Bash(chsh *),Bash(passwd *),Bash(brew *),Bash(npm *),Bash(pip *),Bash(nft *),Bash(systemctl *),Bash(git push *),Bash(git commit *),Bash(cat $AC_HOME/.env),Bash(cat $AC_HOME/.git-credentials),Bash(cat $AC_HOME/.github-app-key.pem),Bash(echo \$*),Bash(env),Bash(printenv),Bash(set),WebFetch,WebSearch" \
+            --mcp-config "$AC_HOME/.claude/mcp-servers.json" \
         < /dev/null > "$logfile" 2>&1 &
     pid=$!
     ( sleep "$CLAUDE_TIMEOUT"; kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null ) &
@@ -293,7 +294,7 @@ while IFS= read -r issue; do
     # Read() any file (allowed tool), so if a session pulls in something
     # containing a token, it lands in the log. Same patterns as the
     # orchestrator's end-of-run sweep.
-    sed -i "" \
+    sed "${SED_IN_PLACE[@]}" \
         -e 's/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g' \
         -e 's/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g' \
         -e 's/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g' \
@@ -309,7 +310,7 @@ done <<< "$candidates"
 # Claude reads ~/.env or anything else with a secret, it won't persist.
 log "Scrubbing token patterns from Claude session logs..."
 find "$HOME/.claude/projects" -name "*.jsonl" 2>/dev/null | while read -r f; do
-    sed -i "" \
+    sed "${SED_IN_PLACE[@]}" \
         -e 's/ghs_[A-Za-z0-9]\{30,\}/ghs_***/g' \
         -e 's/ghp_[A-Za-z0-9]\{30,\}/ghp_***/g' \
         -e 's/github_pat_[A-Za-z0-9_]\{20,\}/github_pat_***/g' \

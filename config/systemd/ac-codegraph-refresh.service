@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh AetherSDR code graph from the upstream checkout
+Requires=docker.service
+After=docker.service network-online.target
+RequiresMountsFor=/srv/aetherclaude
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2h
+Nice=10
+UMask=0007
+EnvironmentFile=/etc/aetherclaude/graph.env
+ExecStartPre=/usr/bin/runuser -u acgraph -- /usr/bin/git -C /srv/aetherclaude/graph-source pull --ff-only --recurse-submodules
+ExecStart=/usr/bin/docker run --rm --name ac-codegraph --user ${GRAPH_UID}:965 --cap-drop ALL --security-opt no-new-privileges --memory 12g --cpus 6 --pids-limit 512 --network none --workdir /tmp --env HOME=/tmp --env AC_GRAPH_JOBS=6 --mount type=bind,src=/srv/aetherclaude/graph-source,dst=/src,readonly --mount type=bind,src=/srv/aetherclaude/repo/bin,dst=/tools,readonly --mount type=bind,src=/srv/aetherclaude/graph,dst=/out aetherclaude-codegraph:arch /codegraph-run.sh
+ExecStartPost=/usr/bin/runuser -u aetherclaude -- /usr/bin/python3 -I /srv/aetherclaude/repo/bin/codegraph-cartographer.py --db /srv/aetherclaude/graph/codegraph.db --aibom /srv/aetherclaude/logs/aibom-latest.json --out-dir /srv/aetherclaude/graph
+ExecStopPost=-/usr/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then /usr/bin/docker stop -t 15 ac-codegraph; fi'

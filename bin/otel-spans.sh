@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/bash
+#!/usr/bin/env bash
 # otel-spans.sh — OpenTelemetry spans for one orchestrator run (sourced by
 # run-agent.sh).
 #
@@ -15,7 +15,7 @@
 # Use:
 #   otel_run_begin                       # once, after LOCK_KEY / AETHER_TRACE_ID are set
 #   otel_step "skill review_prs" skill_review_prs "$APP_TOKEN"
-#   TRACEPARENT="$(otel_traceparent)" claude -p …
+#   TRACEPARENT="$(otel_traceparent)" "$TOOL_CLAUDE" -p …
 #   otel_run_end "$rc"                   # from the EXIT trap
 
 OTEL_TRACES_URL="${OTEL_TRACES_URL:-http://127.0.0.1:4318/v1/traces}"
