@@ -132,8 +132,12 @@ def describe(result):
 # ── Building ─────────────────────────────────────────────────────────────
 
 def unit_state(unit):
-    return subprocess.run(['systemctl', 'show', unit, '-p', 'ActiveState', '--value'],
-                          capture_output=True, text=True, timeout=30).stdout.strip()
+    """The unit's ActiveState, or 'queued' while a start is pending. A unit that
+    waits for another one still reads as inactive."""
+    shown = subprocess.run(['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'Job'],
+                           capture_output=True, text=True, timeout=30).stdout
+    values = dict(line.split('=', 1) for line in shown.splitlines() if '=' in line)
+    return 'queued' if values.get('Job', '0') not in ('', '0') else values.get('ActiveState', '')
 
 
 def wait_for(unit, limit):
@@ -146,14 +150,35 @@ def wait_for(unit, limit):
     return False
 
 
+def baseline_for(repo, commit):
+    """Main's result, from a build that has every main commit the change is based
+    on. With an older one, failures that newer main commits brought would be
+    blamed on the change. Main is built first if need be; {} if that fails."""
+    fork = git('merge-base', 'origin/main', commit, cwd=repo).stdout.strip()
+    for attempt in range(3):
+        baseline = read_json(CHECKS / 'base/result.json')
+        base = baseline.get('source')
+        if isinstance(base, str) and re.fullmatch(r'[0-9a-f]{40}', base) \
+                and git('merge-base', '--is-ancestor', fork, base, cwd=repo, check=False).returncode == 0:
+            return baseline
+        if attempt == 2:
+            break
+        log(f'main has to be built first: {fork[:9]} is newer than its last build')
+        # The second request starts a new build if one from before was running.
+        if send('build') != 'queued' or not wait_for('ac-build.service', BUILD_LIMIT):
+            break
+    return {}
+
+
 def build(name, repo, commit):
     """Build commit merged with the main that the baseline was built from."""
     STATE.mkdir(exist_ok=True)
     with open(STATE / f'{name}.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        base = read_json(CHECKS / 'base/result.json').get('source') or ''
-        if not re.fullmatch(r'[0-9a-f]{40}', base):
-            return {'state': 'error', 'errors': ['main has not been built yet']}
+        baseline = baseline_for(repo, commit)
+        base = baseline.get('source')
+        if not base:
+            return {'state': 'error', 'errors': ['main has not been built at a commit this change can be compared with']}
         merge = git('merge-tree', '--write-tree', '--no-messages', base, commit, cwd=repo, check=False)
         if merge.returncode not in (0, 1):
             return {'state': 'error', 'errors': ['the merge with main could not be prepared']}
@@ -170,7 +195,35 @@ def build(name, repo, commit):
             tar.unlink(missing_ok=True)
         path = RESULTS / name / 'result.json'
         fresh = path.is_file() and path.lstat().st_mtime >= started - 2
-        return {**parse_result(read_json(path) if fresh else {}), 'merged': merge.returncode == 0, 'base': base}
+        result = against(parse_result(read_json(path) if fresh else {}), baseline)
+        return {**result, 'merged': merge.returncode == 0, 'base': base}
+
+
+def against(result, baseline):
+    """Main may be rebuilt while a change waits for its turn. Failures that the
+    main it was merged with already had are not the change's."""
+    old = set(names(baseline.get('failing'), 2000))
+    mine = [f for f in result.get('failed', []) if f['test'] not in old]
+    known = sorted({*result.get('known', []), *(f['test'] for f in result.get('failed', []) if f['test'] in old)})
+    if result['state'] != 'failed' or result['stage'] != 'tests' or len(mine) == len(result['failed']):
+        return result
+    return {**result, 'failed': mine, 'known': known, 'state': 'failed' if mine or result['more_failed'] else 'passed'}
+
+
+def connect(repo, ref):
+    """Fetch history until ref and main meet. The workspace is a shallow clone,
+    and a pull request may have left main long ago."""
+    for step in ('--deepen=500', '--deepen=3000', '--unshallow', None):
+        if git('merge-base', 'origin/main', ref, cwd=repo, check=False).returncode == 0:
+            return
+        if step and git('rev-parse', '--is-shallow-repository', cwd=repo).stdout.strip() == 'true':
+            git('fetch', '-q', '--no-tags', step, 'origin', '+refs/heads/main:refs/remotes/origin/main', ref_source(ref) + ':' + ref, cwd=repo)
+    raise RuntimeError(f'{ref} shares no history with main')
+
+
+def ref_source(ref):
+    """The GitHub ref that refs/ac-checks/pr-N was fetched from."""
+    return f"+refs/pull/{ref.rsplit('-', 1)[1]}/head"
 
 
 def documentation_only(repo, commit):
@@ -231,6 +284,7 @@ def check_pr(number):
             return log(f"PR #{number} {old['sha'][:9]} is already built: {old['result']['state']}")
         ref = f'refs/ac-checks/pr-{number}'
         git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main', f'+refs/pull/{number}/head:{ref}')
+        connect(WORKSPACE, ref)
         commit = git('rev-parse', ref).stdout.strip()
         result = {'state': 'skipped'} if documentation_only(WORKSPACE, commit) else build(f'pr-{number}', WORKSPACE, commit)
         log(f"PR #{number} {commit[:9]}: {result['state']} {result.get('stage', '')}")

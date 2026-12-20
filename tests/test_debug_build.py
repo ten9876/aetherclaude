@@ -120,7 +120,9 @@ class Requests(unittest.TestCase):
         for d in ('checks/in', 'checks/base', 'results', 'repo'):
             (self.dir / d).mkdir(parents=True)
         self.git('init', '-q', '-b', 'main')
+        self.main_builds = []
         self.base = self.commit('a.txt', 'one\n')
+        self.git('update-ref', 'refs/remotes/origin/main', self.base)
         (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
         for name, value in {'CHECKS': self.dir / 'checks', 'RESULTS': self.dir / 'results', 'STATE': self.dir / 'state',
                             'WORKSPACE': str(self.repo), 'send': self.send, 'unit_state': lambda unit: 'inactive',
@@ -142,6 +144,10 @@ class Requests(unittest.TestCase):
 
     def send(self, request):
         self.sent.append(request)
+        if request == 'build':
+            if self.main_builds:
+                (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.main_builds.pop(0)}))
+            return 'queued'
         name = request.removeprefix('check-')
         tar = self.dir / f'checks/in/{name}.tar'
         self.built.append(subprocess.run(['tar', '-tf', str(tar)], capture_output=True, text=True).stdout.split())
@@ -164,6 +170,29 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.built, [['a.txt', 'b.txt', 'c.txt']])
         self.assertEqual(list((self.dir / 'checks/in').iterdir()), [])
 
+    def test_main_is_built_first_when_the_change_is_based_on_a_newer_one(self):
+        newer = self.commit('m.txt', 'm\n')
+        self.git('update-ref', 'refs/remotes/origin/main', newer)
+        change = self.commit('b.txt', 'b\n')
+        self.main_builds = [self.base, newer]   # the first one was already running
+        r = check.build('pr-5', self.repo, change)
+        self.assertEqual((r['state'], r['base'], self.sent), ('passed', newer, ['build', 'build', 'check-pr-5']))
+        self.sent.clear()
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base}))
+        r = check.build('pr-5', self.repo, change)
+        self.assertEqual((r['state'], self.sent), ('error', ['build', 'build']))
+
+    def test_failures_of_the_main_it_was_merged_with_do_not_count(self):
+        change = self.branch('b.txt', 'b\n')
+        (self.dir / 'checks/base/result.json').write_text(json.dumps({'source': self.base, 'failing': ['old']}))
+        failed = [{'test': 'old', 'output': [], 'frames': []}]
+        self.reply = {**PASS, 'state': 'failed', 'failed': failed}
+        r = check.build('pr-5', self.repo, change)
+        self.assertEqual((r['state'], r['failed'], r['known']), ('passed', [], ['old']))
+        self.reply['failed'] = failed + [{'test': 'new', 'output': [], 'frames': []}]
+        r = check.build('pr-5', self.repo, change)
+        self.assertEqual((r['state'], [f['test'] for f in r['failed']]), ('failed', ['new']))
+
     def test_a_conflicting_change_is_built_alone(self):
         change = self.branch('a.txt', 'two\n')
         self.git('checkout', '-q', 'main')
@@ -179,6 +208,21 @@ class Requests(unittest.TestCase):
         os.utime(self.dir / 'results/pr-5/result.json', (1, 1))
         self.reply = None
         self.assertEqual(check.build('pr-5', self.repo, change)['state'], 'error')
+
+    def test_history_is_fetched_until_the_change_meets_main(self):
+        change = self.branch('b.txt', 'b\n')
+        self.git('update-ref', 'refs/pull/5/head', change)
+        self.git('checkout', '-q', 'main')
+        for i in range(3):
+            self.commit('c.txt', f'{i}\n')
+        shallow = self.dir / 'shallow'
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', f'file://{self.repo}', str(shallow)], check=True)
+        fetch = ['git', '-C', str(shallow), 'fetch', '-q', '--depth', '1', 'origin', '+refs/pull/5/head:refs/ac-checks/pr-5']
+        subprocess.run(fetch, check=True)
+        merge_base = lambda: check.git('merge-base', 'origin/main', change, cwd=shallow, check=False).stdout.strip()
+        self.assertEqual(merge_base(), '')
+        check.connect(shallow, 'refs/ac-checks/pr-5')
+        self.assertEqual(merge_base(), self.base)
 
     def test_comment_is_posted_on_failure_and_then_updated(self):
         calls = []
@@ -219,6 +263,12 @@ class Requests(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
+    def test_a_pending_start_is_not_an_ended_unit(self):
+        for shown, want in (('Job=812\nActiveState=inactive\n', 'queued'), ('ActiveState=inactive\n', 'inactive'),
+                            ('Job=0\nActiveState=failed\n', 'failed'), ('Job=9\nActiveState=activating\n', 'queued')):
+            with mock.patch.object(check.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, shown)):
+                self.assertEqual(check.unit_state('x.service'), want)
+
     def test_dispatcher_names(self):
         self.assertEqual(dispatch.unit_for('check-pr-7'), 'ac-check@pr-7.service')
         self.assertEqual(dispatch.unit_for('check-issue-7'), 'ac-check@issue-7.service')
