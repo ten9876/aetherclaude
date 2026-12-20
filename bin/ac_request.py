@@ -8,7 +8,7 @@ def send(request):
         client.settimeout(12)
         client.connect('/run/ac-dispatch.sock')
         client.sendall(request.encode('ascii') + b'\n')
-        return client.makefile('rb').readline(20).decode('ascii').strip()
+        return client.makefile('rb').readline(8192).decode('ascii').strip()
 
 
 def request_job(key):
