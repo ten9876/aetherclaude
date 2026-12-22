@@ -27,8 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / 'bin/run-agent.sh').read_text()
 
 # USD/MTok: input, output, cache read, one-hour cache write. Verified
-# 2026-10-31 against https://platform.claude.com/docs/en/about-claude/pricing.
+# 2026-12-22 against https://platform.claude.com/docs/en/about-claude/pricing.
 EXPECTED_MODEL_RATES = {
+    'claude-fable-5-2': (8, 40, .20, 16),
+    'claude-mythos-5-2': (8, 40, .20, 16),
+    'claude-opus-5-6': (4, 20, .20, 8),
+    'claude-sonnet-5-6': (2, 10, .10, 4),
     'claude-fable-5-1': (10, 50, .25, 20),
     'claude-opus-5-5': (4, 20, .20, 8),
     'claude-sonnet-5-5': (2, 10, .10, 4),
@@ -122,16 +126,16 @@ class ReviewModelTests(unittest.TestCase):
         tp = '00-' + 'ab' * 16 + '-' + 'cd' * 8 + '-01'
         args = self.run_wrapper([], traceparent=tp)
         self.assertEqual(self.last_traceparent, tp)
-        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-6')
 
-    def test_all_orchestrator_callers_use_opus_5_5(self):
+    def test_all_orchestrator_callers_use_opus_5_6(self):
         args = self.run_wrapper([])
-        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-6')
         self.assertEqual(args[args.index('--allowedTools') + 1], 'Read,Glob,Grep')
 
     def test_model_switch_preserves_effort_and_tools(self):
         args = self.run_wrapper([])
-        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-6')
         self.assertEqual(args[args.index('--effort') + 1], 'medium')
         self.assertEqual(args[args.index('--allowedTools') + 1], 'Read,Glob,Grep')
         self.assertIn('--strict-mcp-config', args)
@@ -139,7 +143,7 @@ class ReviewModelTests(unittest.TestCase):
 
     def test_mention_tool_override_remains_in_third_argument(self):
         args = self.run_wrapper(['Read,Glob'])
-        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-5')
+        self.assertEqual(args[args.index('--model') + 1], 'claude-opus-5-6')
         self.assertEqual(args[args.index('--allowedTools') + 1], 'Read,Glob')
 
     def test_fourth_argument_goes_to_system_prompt_not_prompt(self):
@@ -180,14 +184,14 @@ class ReviewModelTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(),
                          ['review prompt', 'review log'])
 
-    def test_standalone_shell_paths_select_opus_5_5(self):
+    def test_standalone_shell_paths_select_opus_5_6(self):
         for name in ['batch-triage.sh', 'run-stale-triage.sh', 'run-release-notes.sh']:
             with self.subTest(script=name):
                 source = (ROOT / 'bin' / name).read_text()
                 invocation = re.search(r'(?:claude|"\$TOOL_CLAUDE") -p .*?(?=\n[^\n]*[<>])', source, re.S)
                 self.assertIsNotNone(invocation)
                 self.assertEqual(re.findall(r'--model\s+(\S+)', invocation.group()),
-                                 ['claude-opus-5-5'])
+                                 ['claude-opus-5-6'])
 
     def test_python_paths_pass_pinned_model_to_cli(self):
         codegraph = ast.parse((ROOT / 'bin/codegraph-extract-docs.py').read_text())
@@ -195,7 +199,7 @@ class ReviewModelTests(unittest.TestCase):
                      if isinstance(node, ast.Assign)
                      and any(isinstance(t, ast.Name) and t.id == 'CLAUDE_MODEL'
                              for t in node.targets))
-        self.assertEqual(model, 'claude-opus-5-5')
+        self.assertEqual(model, 'claude-opus-5-6')
         call = next(node for node in ast.walk(codegraph)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr == 'run')
@@ -211,12 +215,12 @@ class ReviewModelTests(unittest.TestCase):
         args = call.args[0].elts
         index = next(i for i, arg in enumerate(args)
                      if isinstance(arg, ast.Constant) and arg.value == '--model')
-        self.assertEqual(ast.literal_eval(args[index + 1]), 'claude-opus-5-5')
+        self.assertEqual(ast.literal_eval(args[index + 1]), 'claude-opus-5-6')
 
     def test_agent_manifest_matches_runtime_model(self):
         manifest = json.loads((ROOT / 'aetherclaude.oasf.json').read_text())
-        self.assertIn('claude-opus-5-5', manifest['description'])
-        self.assertNotRegex(json.dumps(manifest), r'claude-opus-5["\s)]')
+        self.assertIn('claude-opus-5-6', manifest['description'])
+        self.assertEqual(set(re.findall(r'claude-opus-[\d-]+', json.dumps(manifest))), {'claude-opus-5-6'})
 
 
 class PricingTests(unittest.TestCase):
@@ -276,7 +280,7 @@ class PricingTests(unittest.TestCase):
                 for model, counts in [('claude-haiku-5-5', [100_000, 0, 0, 0]),
                                       ('claude-haiku-5-5', [100_000, 0, 0, 0]),
                                       ('claude-haiku-5-5', [100_001, 0, 0, 0]),
-                                      ('claude-opus-5-5', [100_000, 0, 0, 0])]]
+                                      ('claude-opus-5-6', [100_000, 0, 0, 0])]]
 
     def test_session_and_marker_price_each_request_before_summing(self):
         with tempfile.TemporaryDirectory(prefix='all-model-cost-') as tmp:
@@ -350,7 +354,7 @@ class PricingTests(unittest.TestCase):
         # Claude Code writes one line per content block of a response, each
         # repeating the response's id and usage.
         usage = dict(zip(self.bot.TOKEN_KEYS, [100_000, 0, 0, 0]))
-        return [{'type': 'assistant', 'message': {'id': 'msg_1', 'model': 'claude-opus-5-5', 'usage': usage,
+        return [{'type': 'assistant', 'message': {'id': 'msg_1', 'model': 'claude-opus-5-6', 'usage': usage,
                                                   'content': [{'type': kind}]}}
                 for kind in ('thinking', 'text', 'tool_use', 'tool_use')]
 
@@ -457,16 +461,16 @@ class PricingTests(unittest.TestCase):
             finally:
                 self.bot.SESSION_ROOT = previous
             self.assertEqual(model, 'claude-fable-5-1')
-            self.assertEqual(self.bot.FALLBACK_MODEL, 'claude-opus-5-5')
+            self.assertEqual(self.bot.FALLBACK_MODEL, 'claude-opus-5-6')
             self.assertAlmostEqual(usd, 10 + 4)
 
-    def test_transcript_model_and_footer_use_opus_5_5(self):
+    def test_transcript_model_and_footer_use_opus_5_6(self):
         with tempfile.TemporaryDirectory(prefix='review-cost-') as tmp:
             project = Path(tmp) / '-review-project'
             project.mkdir()
             (project / 'review-session.jsonl').write_text(json.dumps({
                 'type': 'assistant',
-                'message': {'model': 'claude-opus-5-5', 'usage': {
+                'message': {'model': 'claude-opus-5-6', 'usage': {
                     'input_tokens': 100_000, 'output_tokens': 10_000,
                     'cache_read_input_tokens': 1_000_000,
                     'cache_creation_input_tokens': 50_000,
@@ -478,10 +482,10 @@ class PricingTests(unittest.TestCase):
                 model, totals, cost = self.bot.read_usage_for_session('review-session')
             finally:
                 self.bot.SESSION_ROOT = previous
-            self.assertEqual(model, 'claude-opus-5-5')
+            self.assertEqual(model, 'claude-opus-5-6')
             self.assertAlmostEqual(cost, 1.20)
             self.assertAlmostEqual(self.dashboard['_turn_cost'](model, 100_000, 10_000, 1_000_000, 50_000), 1.20)
-            self.assertIn('cost: $1.2000 · model: claude-opus-5-5', self.bot.format_footer(model, cost))
+            self.assertIn('cost: $1.2000 · model: claude-opus-5-6', self.bot.format_footer(model, cost))
 
 
 if __name__ == '__main__':

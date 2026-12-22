@@ -834,7 +834,7 @@ run_claude() {
             OTEL_SERVICE_NAME=aetherclaude-agent \
             OTEL_RESOURCE_ATTRIBUTES="aetherclaude.trace_id=${AETHER_TRACE_ID:-none},aetherclaude.run=${LOCK_KEY:-none}" \
             claude -p "$prompt" \
-                --model claude-opus-5-5 \
+                --model claude-opus-5-6 \
                 --effort medium \
                 --session-id "$claude_session_id" \
                 --setting-sources user \

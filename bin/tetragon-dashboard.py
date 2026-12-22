@@ -13492,7 +13492,7 @@ a{{color:#0a6aba}}
                 _attr('gen_ai.agent.id', 'github.com/ten9876/aetherclaude'),
                 _attr('gen_ai.agent.description',
                       'Autonomous GitHub issue-triage, PR-review and CI-explainer agent for AetherSDR'),
-                _attr('gen_ai.request.model', 'claude-opus-5-5'),
+                _attr('gen_ai.request.model', 'claude-opus-5-6'),
                 _attr('gen_ai.ioa.span_kind', 'agent'),
                 _attr('gen_ai.ioa.collection_method', 'instrumentation'),
             ]
