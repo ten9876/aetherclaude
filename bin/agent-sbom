@@ -389,7 +389,7 @@ def collect_orchestration() -> list[dict[str, Any]]:
     descriptions = {
         "run-agent.sh": "Orchestrator — webhook-driven state machine per issue",
         "validate-diff.sh": "Validation gate — paths, credentials, CodeGuard, AIBOM",
-        "commit-signed.js": "GraphQL createCommitOnBranch — produces GitHub-key-signed commits",
+        "commit-signed.js": "GitHub Git Data API — produces GitHub-key-signed commits",
         "create-pr.js": "GraphQL enablePullRequestAutoMerge — auto-squash on green CI",
         "github-mcp-server.js": "MCP server — sole GitHub API surface for Claude",
         "github-app-token.sh": "JWT minter — App-installation token for orchestrator",

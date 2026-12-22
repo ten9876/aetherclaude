@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Create a SIGNED commit on a remote branch via GitHub's GraphQL
-// createCommitOnBranch mutation. Commits made via the API on behalf of a
-// GitHub App are automatically signed with GitHub's key, so the resulting
-// commit shows as Verified.
+// Create a SIGNED commit on a remote branch via GitHub's Git Data API.
+// Commits made via the API on behalf of a GitHub App are automatically signed
+// with GitHub's key, so the resulting commit shows as Verified. That holds only
+// while the request names no author or committer.
 //
 // Replaces the local `git push` step in the orchestrator. Reads the file
-// changes from the worktree (compared to main), creates the remote branch
-// if it doesn't exist, then commits all changes in one signed commit.
+// changes from the worktree (compared to main), uploads each file on its own,
+// makes one signed commit of them and then points the remote branch at it.
+// GitHub ends a request after 10 seconds, which one request with every file in
+// it exceeds once tests/tests.cmake is among them.
 //
 // Usage:
 //   commit-signed.js <branch> <commit-message> <worktree-path>
@@ -17,7 +19,7 @@ const crypto = require('crypto');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 
 const HOME = require('os').homedir();
 const UPSTREAM_REPO = 'aethersdr/AetherSDR';
@@ -65,15 +67,15 @@ function apiCall(method, apiPath, body, token, bearer) {
             let body = '';
             res.on('data', c => body += c);
             res.on('end', () => {
+                if (res.statusCode >= 400) {
+                    const e = new Error(`${method} ${apiPath}: HTTP ${res.statusCode}: ${body.substring(0, 500)}`);
+                    e.status = res.statusCode;
+                    return reject(e);
+                }
                 try {
-                    const parsed = JSON.parse(body);
-                    if (res.statusCode >= 400) {
-                        reject(new Error(`HTTP ${res.statusCode}: ${body.substring(0, 500)}`));
-                    } else {
-                        resolve(parsed);
-                    }
+                    resolve(JSON.parse(body));
                 } catch (e) {
-                    reject(new Error(`Parse error: ${body.substring(0, 200)}`));
+                    reject(new Error(`${method} ${apiPath}: HTTP ${res.statusCode} with a reply that is not JSON: ${body.substring(0, 200)}`));
                 }
             });
         });
@@ -81,6 +83,19 @@ function apiCall(method, apiPath, body, token, bearer) {
         if (data) req.write(data);
         req.end();
     });
+}
+
+// Uploads and commits change nothing a reader sees until the branch moves, so
+// they can be sent again after a server error or a lost connection.
+async function retried(...args) {
+    for (const wait of [2000, 5000, null]) {
+        try {
+            return await apiCall(...args);
+        } catch (e) {
+            if (wait === null || (e.status && e.status < 500)) throw e;
+            await new Promise(done => setTimeout(done, wait));
+        }
+    }
 }
 
 function git(args, cwd) {
@@ -159,48 +174,42 @@ async function main() {
         process.exit(1);
     }
 
-    // 3. Ensure remote branch exists (create from main HEAD if not).
-    //    GraphQL createCommitOnBranch requires the branch to exist.
-    let branchHeadSha = baseSha;
+    // 3. The commit goes on top of the branch if it exists, else of main. A
+    //    branch that main already contains has nothing of its own to keep.
+    const api = `/repos/${UPSTREAM_REPO}/git`;
+    let head = null;
     try {
-        const ref = await apiCall('GET', `/repos/${UPSTREAM_REPO}/git/ref/heads/${branch}`, null, token, false);
-        branchHeadSha = ref.object.sha;
+        head = (await retried('GET', `${api}/ref/heads/${branch}`, null, token, false)).object.sha;
     } catch (e) {
-        // 404 - create it
-        await apiCall('POST', `/repos/${UPSTREAM_REPO}/git/refs`,
-            {ref: `refs/heads/${branch}`, sha: baseSha}, token, false);
+        if (e.status !== 404) throw e;
+    }
+    let parent = baseSha;
+    if (head) {
+        try { git(`merge-base --is-ancestor ${head} ${baseSha}`, worktree); } catch (e) { parent = head; }
     }
 
-    // 4. Build createCommitOnBranch GraphQL mutation
-    const lines = message.split('\n');
-    const headline = lines[0];
-    const body = lines.slice(1).join('\n').trim();
-
-    const mutation = `
-        mutation($input: CreateCommitOnBranchInput!) {
-            createCommitOnBranch(input: $input) {
-                commit { oid url signature { isValid wasSignedByGitHub } }
-            }
-        }`;
-    const input = {
-        branch: { repositoryNameWithOwner: UPSTREAM_REPO, branchName: branch },
-        message: { headline, body: body || undefined },
-        expectedHeadOid: branchHeadSha,
-        fileChanges: { additions, deletions }
-    };
-
-    const gql = await apiCall('POST', '/graphql', {query: mutation, variables: {input}}, token, false);
-    if (gql.errors && gql.errors.length) {
-        console.log(JSON.stringify({error: gql.errors.map(e => e.message).join('; ')}));
-        process.exit(1);
+    // 4. Upload the files, then make the tree and the commit.
+    const tree = deletions.map(d => ({path: d.path, mode: '100644', type: 'blob', sha: null}));
+    for (const {path: file, contents} of additions) {
+        const blob = await retried('POST', `${api}/blobs`, {content: contents, encoding: 'base64'}, token, false);
+        // No shell here: the agent chose the file's name.
+        const entry = execFileSync('git', ['ls-files', '-s', '--', file], {cwd: worktree, encoding: 'utf8'});
+        const mode = entry.startsWith('100755') ? '100755' : '100644';
+        tree.push({path: file, mode, type: 'blob', sha: blob.sha});
     }
-    const commit = gql.data.createCommitOnBranch.commit;
-    console.log(JSON.stringify({
-        sha: commit.oid,
-        url: commit.url,
-        verified: commit.signature ? commit.signature.isValid : null,
-        signedByGitHub: commit.signature ? commit.signature.wasSignedByGitHub : null
-    }));
+    const parentTree = (await retried('GET', `${api}/commits/${parent}`, null, token, false)).tree.sha;
+    const newTree = await retried('POST', `${api}/trees`, {base_tree: parentTree, tree}, token, false);
+    const commit = await retried('POST', `${api}/commits`,
+        {message: message.trim(), tree: newTree.sha, parents: [parent]}, token, false);
+
+    // 5. Point the branch at it.
+    if (head) {
+        await retried('PATCH', `${api}/refs/heads/${branch}`, {sha: commit.sha, force: false}, token, false);
+    } else {
+        await apiCall('POST', `${api}/refs`, {ref: `refs/heads/${branch}`, sha: commit.sha}, token, false);
+    }
+    const verified = commit.verification ? commit.verification.verified : null;
+    console.log(JSON.stringify({sha: commit.sha, url: commit.html_url, verified, signedByGitHub: verified}));
 }
 
 main().catch(e => {
