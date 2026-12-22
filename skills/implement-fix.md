@@ -88,8 +88,12 @@ Your task for this pass (IMPLEMENT):
      list also include the `.cpp` that defines my new symbol reference?
      If LogManager.cpp is now needed, does it have its own dependencies
      (AsyncLogWriter.cpp → AppSettings.cpp) that must also be added?
-   - **Build every affected test target locally** before commit:
-     `cmake --build build --target <test_name>`. If link fails, add the
+   - **Build every affected test target locally** before commit. Configure once:
+     `cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DAETHER_SHARED_CORE=ON -DCMAKE_LINKER_TYPE=LLD`
+     (leave out the linker option if `ld.lld` is not installed), then
+     `cmake --build build --target <test_name> [<test_name> ...]`. Always name
+     the targets: without `--target` it builds about a thousand test programs,
+     which the harness does anyway after you commit. If link fails, add the
      missing `.cpp` to the target's source list and rebuild until clean.
    **Heuristic shortcut:** if your change involves the words "consolidate",
    "extract", "share", "centralize", or "deduplicate", you should always

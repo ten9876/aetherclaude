@@ -370,6 +370,24 @@ class Wiring(unittest.TestCase):
             built = subprocess.run(['ninja', '-C', 'out', '-v'], cwd=d, check=True, capture_output=True, text=True).stdout
         self.assertEqual(re.findall(r' -g(\d)', built), ['3', '1'])
 
+    def test_lld_is_used_only_where_it_is_installed(self):
+        script = (ROOT / 'bin/debug-build.sh').read_text()
+        line = re.search(r'(?m)^command -v ld\.lld .*$', script)[0]
+        for installed in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                if installed:
+                    Path(d, 'ld.lld').write_text('#!/bin/sh\n')
+                    Path(d, 'ld.lld').chmod(0o755)
+                out = subprocess.run([shutil.which('bash'), '-c', f'RULES=()\n{line}\necho "${{RULES[@]}}"'],
+                                     env={'PATH': d}, check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, '-DCMAKE_LINKER_TYPE=LLD' if installed else '')
+
+    def test_issue_worktrees_share_compiled_files(self):
+        root = re.search(r'(?m)^AC_WORKTREES=(.+)$', (ROOT / 'config/host/linux.env').read_text())[1]
+        for unit in ('ac-run@.service', 'ac-task@.service'):
+            text = (ROOT / 'config/systemd' / unit).read_text()
+            self.assertIn(f'CCACHE_BASEDIR={root} CCACHE_NOHASHDIR=1\n', text)
+
     def test_builds_take_separate_lanes(self):
         script = (ROOT / 'bin/debug-build.sh').read_text()
         lanes = int(re.search(r'(?m)^LANES=(\d+)$', script)[1])

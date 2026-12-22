@@ -59,6 +59,8 @@ RULES=()
 for lang in C CXX; do
     RULES+=("-DCMAKE_${lang}_COMPILE_OBJECT=<CMAKE_${lang}_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -g1 -o <OBJECT> -c <SOURCE>")
 done
+# lld links the thousand test programs much faster. A host without it keeps ld.
+command -v ld.lld >/dev/null && RULES+=(-DCMAKE_LINKER_TYPE=LLD)
 # cmake reads CMAKE_GENERATOR; the launchers must be arguments for the vendored
 # sub-builds to see them too.
 timeout 15m cmake -S src -B out -G Ninja -DCMAKE_BUILD_TYPE=Debug -DAETHER_SHARED_CORE=ON "${RULES[@]}" \
