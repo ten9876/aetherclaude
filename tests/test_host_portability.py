@@ -25,6 +25,12 @@ class HostPortabilityTests(unittest.TestCase):
             for key, value in HOST.items():
                 self.assertIn(f'{key}={value}', result.splitlines())
 
+    def test_agent_instructions_name_paths_of_this_host(self):
+        texts = [*(ROOT / 'skills').rglob('*.md'), *(ROOT / 'config/claude/agents').glob('*.md')]
+        self.assertGreater(len(texts), 5)
+        for path in texts:
+            self.assertNotIn('/Users/', path.read_text(), path.name)
+
     def test_settings_deny_rules_follow_host(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = Path(tmp) / 'settings.json'

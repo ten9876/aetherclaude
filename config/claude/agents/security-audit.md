@@ -27,7 +27,7 @@ whether data reaching the changed code is attacker-controlled.
 ## Rules
 
 CodeGuard rules live in
-`/Users/aetherclaude/.claude/plugins/marketplaces/project-codeguard/skills/codeguard/references/`,
+`/home/aetherclaude/.claude/plugins/marketplaces/project-codeguard/skills/codeguard/references/`,
 one markdown file per rule. Choose rules by what the change does, not by the
 language a rule's examples use: AetherSDR is C/C++ with Qt, and several
 rules that apply to its network and protocol code use other languages in
