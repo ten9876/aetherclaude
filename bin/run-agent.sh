@@ -2859,7 +2859,7 @@ work that is already merged."
             cd "$WORKTREE"
 
             # ORCHESTRATOR: Push to remote as a SIGNED commit
-            # Use createCommitOnBranch GraphQL — commits made via the GitHub
+            # Use the Git Data API — commits made via the GitHub
             # API on behalf of a GitHub App are auto-signed with GitHub's key,
             # so the resulting commit shows verified status. Replaces the
             # plain `git push` (which would push unsigned local commits).
