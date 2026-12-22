@@ -1147,11 +1147,18 @@ skill_welcome_first_timers() {
     log "--- Skill: First-Time Contributor Welcome ---"
     local token="$1"
 
+    # A run for one issue or PR looks only at that number (comments on a PR
+    # arrive as issue-N); a plain issue gets no welcome. Only scheduled and
+    # manual runs sweep the open PRs.
     local prs
-    if [[ "${LOCK_KEY:-}" =~ ^pr-([0-9]+)$ ]]; then
-        local trigger_pr="${BASH_REMATCH[1]}"
+    if [[ "${LOCK_KEY:-}" =~ ^(pr|issue)-([0-9]+)$ ]]; then
+        local trigger_pr="${BASH_REMATCH[2]}"
         prs=$(github_api GET "/repos/${REPO}/pulls/${trigger_pr}" "$token" \
               | jq -c 'if type=="object" and .number then [.] else [] end')
+        if [ "$prs" = "[]" ]; then
+            log "Welcome: #${trigger_pr} is not a PR, nothing to do"
+            return 0
+        fi
         log "Welcome scoped to triggering PR #${trigger_pr}"
     else
         prs=$(github_api GET "/repos/${REPO}/pulls?state=open&sort=created&direction=desc&per_page=30" "$token" \
@@ -1186,8 +1193,9 @@ skill_welcome_first_timers() {
             MEMBER|OWNER|COLLABORATOR) continue ;;
         esac
 
-        # Already welcomed on some PR (persistent, survives across runs).
-        if [ -n "$(get_state "welcomed:${author}")" ]; then
+        # Already welcomed on some PR, or already found to have a merged PR
+        # (both persistent, so a known author costs no search).
+        if [ -n "$(get_state "welcomed:${author}")" ] || [ -n "$(get_state "contributor:${author}")" ]; then
             continue
         fi
 
@@ -1199,6 +1207,7 @@ skill_welcome_first_timers() {
             continue
         fi
         if [ "$merged" -gt 0 ]; then
+            set_state "contributor:${author}" "merged"
             continue
         fi
 
