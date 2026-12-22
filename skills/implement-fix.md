@@ -60,7 +60,7 @@ Your task for this pass (IMPLEMENT):
    risk. Treat that warning the same way: if it flagged high-risk callers,
    cite them.
 4. For SmartSDR protocol questions, consult the FlexLib C# reference at
-   `/Users/aetherclaude/reference/FlexLib/` — read-only upstream source,
+   `/srv/aetherclaude/reference/FlexLib/` — read-only upstream source,
    authoritative for command/status/VITA-49 behavior. (This is also
    Principle I of the constitution.)
 5. Implement the fix with focused, minimal changes.
@@ -80,14 +80,19 @@ Your task for this pass (IMPLEMENT):
    `undefined reference to ...` when a new dependency isn't in their
    source list. The fix is to add the dependency's `.cpp` (and any
    transitive `.cpp` it pulls in via member variables) to the affected
-   test target's `add_executable(...)` block.
+   test target's `add_executable(...)` block. Sources that many tests need,
+   such as `LogManager`, `AsyncLogWriter` and `AppSettings`, are compiled once
+   as `aether_test_*` objects: use the object, because configure fails if a
+   test compiles one of them again. `tests/README.md` lists them.
    **Procedure:**
-   - For each `.cpp` you modified, grep `CMakeLists.txt` for the filename
-     to find every `add_executable(...)` block that lists it directly.
+   - For each `.cpp` you modified, grep `tests/tests.cmake` for the filename
+     to find every `add_executable(...)` block that lists it directly. All
+     test targets are defined there, none in `CMakeLists.txt`. If the file is
+     part of an `aether_test_*` object, grep for that object's name too.
    - For each such test target, mentally walk: does the test's source
-     list also include the `.cpp` that defines my new symbol reference?
-     If LogManager.cpp is now needed, does it have its own dependencies
-     (AsyncLogWriter.cpp → AppSettings.cpp) that must also be added?
+     list also include the `.cpp` or object that defines my new symbol
+     reference? If LogManager is now needed, are the objects it depends on
+     (AsyncLogWriter, AppSettings) there too?
    - **Build every affected test target locally** before commit. Configure once:
      `cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DAETHER_SHARED_CORE=ON -DCMAKE_LINKER_TYPE=LLD`
      (leave out the linker option if `ld.lld` is not installed), then

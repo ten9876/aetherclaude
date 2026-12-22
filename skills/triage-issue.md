@@ -20,7 +20,7 @@ ${ATTACHMENTS}
 Read the issue carefully and the relevant source files. For SmartSDR
 protocol questions (status messages, command syntax, VITA-49, firmware
 quirks), consult the FlexLib C# reference at
-`/Users/aetherclaude/reference/FlexLib/` — it's the upstream
+`/srv/aetherclaude/reference/FlexLib/` — it's the upstream
 implementation and the source of truth for protocol behavior.
 
 You must do all three of these steps in this single pass:

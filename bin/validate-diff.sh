@@ -73,8 +73,8 @@ for file in $CHANGED_FILES; do
 done
 
 # --- Check 2: Only allow changes in approved top-level paths ---
-# tests/ is included because AetherSDR has an existing test harness wired
-# into CMakeLists.txt (client_eq_test, client_eq_smoothing_test, …) and
+# tests/ is included because AetherSDR has an existing test harness declared
+# in tests/tests.cmake (client_eq_test, client_eq_smoothing_test, …) and
 # Claude correctly follows that pattern when adding regression coverage
 # for a bug fix. Without it, every fix that adds a test gets blocked.
 for file in $CHANGED_FILES; do
