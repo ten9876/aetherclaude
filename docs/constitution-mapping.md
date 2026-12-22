@@ -110,7 +110,9 @@ JSONL's mtime — Claude appends to that file on every `tool_use` /
 Kill only fires when:
 
 - The JSONL has been quiet for more than `CLAUDE_MAX_IDLE` seconds
-  (default **180**), AND total elapsed > 60s (startup grace).
+  (default **180**), AND total elapsed > 60s (startup grace). While a
+  shell command runs, which writes nothing until it ends, the limit is
+  `CLAUDE_MAX_COMMAND_IDLE` (default **660**).
 - OR the absolute `CLAUDE_HARD_CEILING` (default **3600s** / 60 min)
   is hit — a runaway loop that produces output indefinitely still
   gets stopped, but a productive 25-minute implement run keeps going.
