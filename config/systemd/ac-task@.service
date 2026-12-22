@@ -16,7 +16,8 @@ Environment=PATH=/srv/aetherclaude/repo/.venv/bin:/home/aetherclaude/.local/bin:
 Environment=HTTPS_PROXY=http://127.0.0.1:8888 HTTP_PROXY=http://127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
 # Any build started here uses Ninja, ccache and the shared job slots.
 Environment=CMAKE_GENERATOR=Ninja CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
-Environment=CCACHE_DIR=/home/aetherclaude/.cache/ccache CCACHE_MAXSIZE=5G
+# Without the last two, a file compiled in one issue's worktree is not found from another's.
+Environment=CCACHE_DIR=/home/aetherclaude/.cache/ccache CCACHE_MAXSIZE=20G CCACHE_BASEDIR=/srv/aetherclaude/worktrees CCACHE_NOHASHDIR=1
 Environment="MAKEFLAGS=-j --jobserver-auth=fifo:/run/ac-jobserver/fifo"
 SupplementaryGroups=acjobs
 Environment=CODEGRAPH_DB=/srv/aetherclaude/graph/codegraph.db EVENTS_DB=/srv/aetherclaude/data/events.db AETHERSDR_ROOT=/srv/aetherclaude/workspace/AetherSDR
