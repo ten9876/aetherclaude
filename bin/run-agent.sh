@@ -3028,6 +3028,23 @@ PYEOF
 # MAIN DISPATCHER
 # =====================================================================
 
+sync_workspace() {
+    # Runs share one checkout and webhooks often start several in the same
+    # second, so one run syncs it at a time. A fetch is tried three times to
+    # ride out a short DNS or network drop.
+    local tries
+    exec 9>"$WORKSPACE/.git/ac-sync.lock"
+    flock -w 600 9 || { log "ERROR: waited 10 min for another run's sync"; return 1; }
+    for tries in 1 2 3; do
+        git fetch origin --quiet 2>/dev/null && break
+        [ "$tries" -eq 3 ] && { log "ERROR: git fetch failed"; exec 9>&-; return 1; }
+        sleep $((tries * 5))
+    done
+    git checkout main --quiet 2>/dev/null || { log "ERROR: checkout of main failed"; exec 9>&-; return 1; }
+    git reset --hard origin/main --quiet 2>/dev/null || { log "ERROR: reset to origin/main failed"; exec 9>&-; return 1; }
+    exec 9>&-
+}
+
 init_actions_db
 log "=== Agent run starting ==="
 
@@ -3038,9 +3055,7 @@ export HTTPS_PROXY="http://127.0.0.1:8888"
 export HTTP_PROXY="http://127.0.0.1:8888"
 export NO_PROXY="localhost,127.0.0.1"
 export GIT_TERMINAL_PROMPT=0
-git fetch origin --quiet 2>/dev/null || { log "ERROR: git fetch failed"; exit 1; }
-git checkout main --quiet 2>/dev/null
-git reset --hard origin/main --quiet 2>/dev/null || { log "ERROR: reset to origin/main failed"; exit 1; }
+sync_workspace || exit 1
 
 # --- Trigger-event scope decision (drives both the pre-flight scanners
 # and the skill dispatcher below) ---
