@@ -652,7 +652,20 @@ except:
 # CLAUDE_TIMEOUT is retained as a backward-compat alias for
 # CLAUDE_HARD_CEILING so existing env overrides still take effect.
 CLAUDE_MAX_IDLE="${CLAUDE_MAX_IDLE:-180}"           # 3 min of silence = stale
+# A shell command writes nothing to the transcript until it ends. Claude Code
+# stops one after 10 minutes at most, so silence while one runs gets longer.
+CLAUDE_MAX_COMMAND_IDLE="${CLAUDE_MAX_COMMAND_IDLE:-660}"
 CLAUDE_HARD_CEILING="${CLAUDE_HARD_CEILING:-${CLAUDE_TIMEOUT:-3600}}"  # 60 min absolute
+
+# True while a shell command of this session, or of one of its subagents, has
+# no result yet. Arguments: the transcript and the subagents directory.
+command_running() {
+    { cat "$1"; find "$2" -type f -name '*.jsonl' -exec cat {} + || true; } 2>/dev/null | jq -en '
+        [inputs | .message.content? | arrays | .[] | objects] as $blocks
+        | [$blocks[] | select(.type == "tool_use" and .name == "Bash") | .id]
+          - [$blocks[] | select(.type == "tool_result") | .tool_use_id]
+        | length > 0' >/dev/null 2>&1
+}
 
 # Default tool surface — used by all skills that legitimately write code
 # (triage, continue-triage, implement-fix, review-pr, explain-ci).
@@ -902,8 +915,11 @@ run_claude() {
                     sub_mtime=$(find "$sub_dir" -type f -name '*.jsonl' -exec stat "${STAT_MTIME[@]}" {} + 2>/dev/null | sort -n | tail -1)
                     [ -n "$sub_mtime" ] && [ "$sub_mtime" -gt "$last_mtime" ] && last_mtime=$sub_mtime
                 fi
-                local idle=$((hb_now - last_mtime))
-                if [ "$idle" -gt "$CLAUDE_MAX_IDLE" ]; then
+                local idle=$((hb_now - last_mtime)) max_idle=$CLAUDE_MAX_IDLE
+                if [ "$idle" -gt "$max_idle" ] && command_running "$active_jsonl" "$sub_dir"; then
+                    max_idle=$CLAUDE_MAX_COMMAND_IDLE
+                fi
+                if [ "$idle" -gt "$max_idle" ]; then
                     log "STALE: Claude Code no tool activity for ${idle}s (PID $claude_pid, elapsed ${hb_elapsed}s), killing"
                     kill -TERM "$claude_pid" 2>/dev/null
                     sleep 5
