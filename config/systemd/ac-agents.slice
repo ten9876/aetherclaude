@@ -2,4 +2,4 @@
 Description=AetherClaude execution and build workloads
 
 [Slice]
-MemoryMax=16G
+MemoryMax=56G
