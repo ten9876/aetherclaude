@@ -23,27 +23,26 @@ when the tunnel stops delivering webhooks. Each cycle:
 
 ## Claude model and PR review findings
 
-All Claude invocation paths explicitly select `claude-opus-5-5`: the main
+All Claude invocation paths explicitly select `claude-opus-5-6`: the main
 orchestrator (triage, implementation, reviews, CI explanations, duplicate
 checks, mentions, and security-audit passes), batch and stale triage,
 release notes, evaluation, and codegraph document extraction. The main
 orchestrator keeps `--effort medium`. The read-only security-audit subagent
-inherits the invoking model. The runner needs Claude Code 2.1.280 or newer
-(`claude --version`).
+inherits the invoking model. Opus 5.6 is tested with Claude Code 2.1.346
+(`claude --version`); 2.1.354 is the first release that lists it.
 
 The review prompt requires a concrete consequence, evidence at the PR head,
 and an actionable correction for each finding. Verification limits are
 disclosed separately, and an empty non-blocking findings section is omitted.
 Code-supported defects and explicit project requirements still qualify.
 
-`config/model-pricing.json` holds the rates for all 20 models on
+`config/model-pricing.json` holds the rates for all 23 models on
 [Anthropic's price list](https://platform.claude.com/docs/en/about-claude/pricing),
-verified October 31, 2026; `bin/bot-cost.py` and `bin/tetragon-dashboard.py`
+verified December 22, 2026, and for the delisted Haiku 3.5; `bin/bot-cost.py` and `bin/tetragon-dashboard.py`
 both read it through `bin/model_pricing.py`, so a price change is one edit.
 They use standard input, output, cached-read, and one-hour cache-write rates,
-including the newer Fable/Mythos 5.1 and Sonnet/Haiku 5.5 rates and legacy
-model snapshots. Older dated transcript IDs resolve to their model's rate;
-any other unknown model is priced as Opus 5.5. Claude Code writes one
+including legacy model snapshots. Older dated transcript IDs resolve to their model's rate;
+any other unknown model is priced as Opus 5.6. Claude Code writes one
 transcript line per content block, each repeating the response's usage, so
 each response is counted once by its message ID.
 

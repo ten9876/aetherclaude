@@ -106,7 +106,7 @@ env \
     HOME="$HOME" PATH="$PATH" \
     HTTPS_PROXY="$HTTPS_PROXY" HTTP_PROXY="$HTTP_PROXY" NO_PROXY="$NO_PROXY" \
     "$TOOL_CLAUDE" -p "$PROMPT" \
-        --model claude-opus-5-5 \
+        --model claude-opus-5-6 \
         --setting-sources user \
         --strict-mcp-config \
         --permission-mode bypassPermissions \
