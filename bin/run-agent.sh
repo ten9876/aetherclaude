@@ -2613,7 +2613,15 @@ except Exception:
             # ---------------------------------------------------------
             if ! implement_lock_acquire "$number"; then
                 log "Issue #${number} — another run (PID $(implement_lock_holder "$number")) is implementing it, skipping"
-                continue
+                break
+            fi
+            # Another run may have finished this issue after this run read
+            # its state; its result stands.
+            issue_state=$(db_get_state "$number")
+            if [ "$issue_state" != "implement" ]; then
+                log "Issue #${number} — another run left it in state ${issue_state}, not implementing"
+                rm -f "$(implement_lock_file "$number")"
+                break
             fi
             local _impl_eligible
             _impl_eligible=$(echo "$issue_data" | jq '[.labels[].name] | any(. == "aetherclaude-eligible")')

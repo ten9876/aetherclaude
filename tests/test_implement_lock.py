@@ -7,6 +7,10 @@ orchestrator run ended by deleting /tmp/aetherclaude/issue-*, and CI-triggered
 runs restarted an implementation another run was still working on. The
 invariant: only one live run implements an issue, a dead holder releases
 the lock, and the sweep leaves a live holder's worktree alone.
+
+On 2026-12-22 runs refused the lock for #8076 asked again without pause, and
+each took over when the holder failed. A refused run moves on to its next
+issue, and a run that gets the lock goes by the state recorded by then.
 """
 import re
 import shutil
@@ -99,6 +103,35 @@ class ImplementLockTests(unittest.TestCase):
         r = self.bash('implement_lock_acquire 7225\n' + sweep(wt))   # this run's own
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(p.name for p in wt.iterdir()), ['issue-7211'])
+
+    def implement(self, state):
+        """Run the start of the implement state for issue 1, then issue 2."""
+        body = SCRIPT[SCRIPT.index('        implement)\n'):]
+        start = body[body.index('            if ! implement_lock_acquire'):body.index('            local _impl_eligible')]
+        return self.bash('n=0\nlog() { echo "$1"; n=$((n + 1)); [ "$n" -lt 5 ] || exit 9; }\n'
+                         'db_get_state() { [ "$1" = 1 ] && echo ' + state + ' || echo implement; }\n'
+                         'for number in 1 2; do\nissue_state=implement\nwhile true; do\n' + start +
+                         '\necho "implements $number"; break\ndone\ndone\n'
+                         'ls ' + str(self.tmp) + ' | grep lock\n')
+
+    def test_refused_run_goes_on_to_the_next_issue(self):
+        holder = self.hold(1)
+        r = self.implement('implement')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        out = r.stdout.splitlines()
+        self.assertEqual(len(out), 4, out)
+        self.assertIn(f'another run (PID {holder.pid})', out[0])
+        self.assertEqual(out[1], 'implements 2')
+
+    def test_issue_finished_by_another_run_is_left_alone(self):
+        for state in ('failed', 'done'):
+            out = self.implement(state).stdout.splitlines()
+            self.assertIn(f'left it in state {state}', out[0])
+            self.assertEqual(out[1:], ['implements 2', 'aetherclaude-implement-2.lock'])
+            (self.tmp / 'aetherclaude-implement-2.lock').unlink()
+
+    def test_free_issue_is_implemented(self):
+        self.assertEqual(self.implement('implement').stdout.splitlines()[:2], ['implements 1', 'implements 2'])
 
     def test_implement_state_takes_the_lock_before_touching_the_worktree(self):
         body = SCRIPT[SCRIPT.index('        implement)\n'):]
