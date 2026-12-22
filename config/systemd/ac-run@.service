@@ -21,7 +21,7 @@ SupplementaryGroups=acjobs
 Environment=CODEGRAPH_DB=/srv/aetherclaude/graph/codegraph.db EVENTS_DB=/srv/aetherclaude/data/events.db AETHERSDR_ROOT=/srv/aetherclaude/workspace/AetherSDR
 ExecStart=/usr/bin/bash /srv/aetherclaude/repo/bin/run-agent.sh %i
 RuntimeMaxSec=8h
-MemoryMax=8G
+MemoryMax=24G
 TasksMax=512
 UMask=0077
 PrivateTmp=yes
