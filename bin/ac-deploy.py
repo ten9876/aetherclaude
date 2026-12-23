@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 
-REMOTE = 'https://github.com/ten9876/aetherclaude.git'
+REMOTE = 'https://github.com/aethersdr/aetherclaude.git'
 ALLOWED_KEYS = {
     '5A382574F57BCA0F64D4F6AFEE65F3AEB3C84A9A',  # maintainer
     '968479A1AFF927E37D1A566BB5690EEEBB952194',  # GitHub, signs merged pull requests

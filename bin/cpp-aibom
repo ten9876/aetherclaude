@@ -1287,7 +1287,7 @@ def emit_sarif(target: Path, components: list[dict[str, Any]]) -> dict[str, Any]
                 "driver": {
                     "name": "cpp-aibom",
                     "version": VERSION,
-                    "informationUri": "https://github.com/ten9876/aetherclaude",
+                    "informationUri": "https://github.com/aethersdr/aetherclaude",
                     "rules": list(rules.values()),
                 },
             },

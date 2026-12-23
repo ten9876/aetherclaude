@@ -171,7 +171,7 @@ does not assume a fixed quota, it observes the actual response.
 
 The `CLAUDE_MIN_TOKEN_SECS` preflight check that *would* have pre-
 throttled was deliberately removed (commit
-[`3547946`](https://github.com/ten9876/aetherclaude/commit/3547946))
+[`3547946`](https://github.com/aethersdr/aetherclaude/commit/3547946))
 because it consumed webhook triggers when it could have just let the
 401 surface from Anthropic naturally.
 
