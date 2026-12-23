@@ -209,7 +209,7 @@ DefenseClaw's terminal dashboard, for viewing only:
 ### On a Mac host
 
 ```bash
-git clone https://github.com/ten9876/aetherclaude.git ~/src/aetherclaude
+git clone https://github.com/aethersdr/aetherclaude.git ~/src/aetherclaude
 cd ~/src/aetherclaude
 ./scripts/deploy.sh
 ```

@@ -13,8 +13,8 @@ concurrency:
 jobs:
   stage:
     if: >-
-      github.repository == 'ten9876/aetherclaude' &&
-      github.actor == github.repository_owner &&
+      github.repository == 'aethersdr/aetherclaude' &&
+      github.actor == 'ten9876' &&
       github.ref == 'refs/heads/main' &&
       github.sha == vars.AC_LINUX_REHEARSAL_SHA
     runs-on: [self-hosted, linux, aethersdr-linux]

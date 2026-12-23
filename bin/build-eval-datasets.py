@@ -28,7 +28,7 @@ import subprocess
 import sys
 
 ACTIONS_DB = os.environ.get('ACTIONS_DB', '/Users/aetherclaude/data/issue-actions.db')
-REPO = os.environ.get('AETHER_REPO', 'ten9876/AetherSDR')
+REPO = os.environ.get('AETHER_REPO', 'aethersdr/AetherSDR')
 FLOWS = ('triage', 'implement', 'review')
 
 # action → flow, and which actions imply a "known-good, human-accepted" outcome
