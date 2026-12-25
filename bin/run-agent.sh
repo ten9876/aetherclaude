@@ -1683,13 +1683,16 @@ skill_review_prs() {
         fi
         [ "$has_review" -gt 0 ] && continue
 
-        # Skip if CI hasn't completed — review after CI so CI explainer can run on failures
+        # Skip if CI hasn't completed — review after CI so CI explainer can run on failures.
+        # macOS checks don't count: GitHub's macOS machines can take hours to
+        # arrive (_checks_ready in tetragon-dashboard.py applies the same rule).
         local ci_runs ci_status
-        ci_runs=$(github_api GET "/repos/${REPO}/commits/${head_sha}/check-runs" "$token")
+        ci_runs=$(github_api GET "/repos/${REPO}/commits/${head_sha}/check-runs?per_page=100" "$token")
         ci_status=$(echo "$ci_runs" | jq -r '
-            if .total_count == 0 then "none"
-            elif [.check_runs[].status] | all(. == "completed") | not then "pending"
-            elif [.check_runs[].conclusion] | any(. == "failure") then "failed"
+            [.check_runs[] | select(.name | test("macos"; "i") | not)]
+            | if length == 0 then "none"
+            elif all(.[]; .status == "completed") | not then "pending"
+            elif any(.[]; .conclusion == "failure") then "failed"
             else "passed" end')
         if [ "$ci_status" != "passed" ]; then
             log "PR #${pr_number} — CI status: ${ci_status}, deferring review"
@@ -3142,7 +3145,7 @@ case "$TRIGGER_EVENT" in
         EVENT_SKILLS="continue-triage,implement-fix"
         EVENT_TOOLS="read_issue,list_issue_comments"
         ;;
-    check_run|workflow_run|check_suite)
+    check_run|workflow_run|workflow_job|check_suite)
         # CI completion drives BOTH:
         #   - explain-ci: act on failures (post a CI-failure explainer)
         #   - review-pr:  act on successes (the PR is now ripe for review)
@@ -3456,7 +3459,7 @@ case "$TRIGGER_EVENT" in
         # write to discussions). Nothing to do.
         :
         ;;
-    check_run|workflow_run)
+    check_run|workflow_run|workflow_job)
         # CI completion. The dashboard webhook receiver now forwards
         # both conclusion=failure AND conclusion=success (see commit
         # f0d6cf2 on tetragon-dashboard). Dispatch all three:

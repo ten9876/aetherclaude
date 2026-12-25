@@ -2803,6 +2803,83 @@ def _ci_event_pr_number(event_type, payload, lookup=None):
         _log_exc('ci_event_pr_number', _e)
         return None
 
+
+# ── Reviews start without macOS ─────────────────────────────────────────
+# A PR is ready for review once every check except the macOS ones has
+# passed. The CI workflow's own completion event waits for macOS too, so the
+# last other job to finish starts the run.
+_review_ready_heads = {}        # head sha -> when its run was requested, bounded
+_review_ready_lock = threading.Lock()
+
+
+def _is_macos_check(name):
+    return 'macos' in (name or '').lower()
+
+
+def _checks_ready(runs, done_id=None):
+    """True when all non-macOS check runs have finished and none failed: the
+    rule of skill_review_prs in run-agent.sh. `done_id` is a job known to have
+    succeeded, whose check run may still read as in progress."""
+    runs = [r for r in runs if not _is_macos_check(r.get('name'))]
+    return bool(runs) and all(
+        r.get('id') == done_id or (r.get('status') == 'completed' and r.get('conclusion') != 'failure')
+        for r in runs)
+
+
+def _review_candidate(payload):
+    """The finished job of a workflow_job webhook that may make a PR ready."""
+    job = payload.get('workflow_job') or {}
+    if (payload.get('action') == 'completed' and job.get('conclusion') == 'success'
+            and job.get('head_sha') and not _is_macos_check(job.get('name'))):
+        return job
+    return None
+
+
+def _start_ready_review(job, get=None, request=None, sleep=time.sleep):
+    """Request the PR's run if this job was the last one its review waited for.
+    Returns the lock key, or None. Runs off the request thread."""
+    sha = job['head_sha']
+    get = get or _webhook_gh_get
+    try:
+        sleep(5)   # jobs that finish together: let GitHub record both
+        if sha in _review_ready_heads:
+            return None
+        checks = get(f'commits/{sha}/check-runs?per_page=100') or {}
+        if not _checks_ready(checks.get('check_runs') or [], job.get('id')):
+            return None
+        number = _pr_for_head(sha, get=get)
+        if not number:
+            return None
+        with _review_ready_lock:
+            if sha in _review_ready_heads:
+                return None
+            if len(_review_ready_heads) >= 512:
+                _review_ready_heads.clear()
+            _review_ready_heads[sha] = time.time()
+        key = f'pr-{number}'
+        # A run already under way may have looked at the checks too early.
+        for _ in range(120):
+            if not _orchestrator_alive(key):
+                break
+            sleep(5)
+        import uuid
+        trace_id = str(uuid.uuid4())
+        for name, value in (('trigger-event', 'workflow_job:completed'), ('trace-id', trace_id)):
+            with open(f'{AC_STATE}/{name}.{key}', 'w') as f:
+                f.write(value)
+        if request is None:
+            from ac_request import request_job as request
+        request(key)
+        with lock:
+            append_event({'time': now_utc_iso(), 'type': 'WEBHOOK', 'uid': 0, 'binary': 'trigger',
+                          'args': f'Agent triggered ({key}): all checks except macOS passed',
+                          'policy': '', 'is_agent': True, 'source': 'webhook', 'trace_id': trace_id})
+        return key
+    except Exception as _e:
+        _log_exc('webhook.ready_review', _e)
+        return None
+
+
 # Failure diagnosis: job_id -> {'kind', 'summary', 'detail', 'file'} parsed
 # from the failed job's log; cached, bounded like the other per-job caches.
 _main_ci_diag = {}
@@ -14317,10 +14394,14 @@ a{{color:#0a6aba}}
                 self.end_headers()
                 return
             action = payload.get('action', '')
-            # Job lifecycle events only feed the active-jobs table:
-            # they are high volume, start no agent run, and are not kept.
+            # Job lifecycle events are high volume and are not kept. They feed
+            # the active-jobs table, and a finished job may make its PR ready
+            # for review.
             if event_type == 'workflow_job':
                 active_jobs_webhook(payload)
+                ready_job = _review_candidate(payload) if LINUX else None
+                if ready_job:
+                    threading.Thread(target=_start_ready_review, args=(ready_job,), daemon=True).start()
                 self.send_response(200); self.end_headers(); self.wfile.write(b'Recorded (active jobs)'); return
             # Keep the verified raw payload and apply it to the contributor
             # data, off the request thread so the reply isn't delayed.
