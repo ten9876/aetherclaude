@@ -143,6 +143,8 @@ Available to you:
 - `mcp__aetherclaude-github__read_issue`, `list_issue_comments`,
   `search_issues` for the linked issue and its thread.
 - `get_check_runs` and `get_ci_run_log` for CI state and failure output.
+  Reviews start before the macOS checks finish: don't wait for them, and don't
+  report a macOS check that is pending or cancelled as a problem.
 
 If `${PR_HEAD_PATH}` is empty the checkout failed: say so in the review, and
 label every completeness check (sibling call sites, missing tests, dead
